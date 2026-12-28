@@ -1,11 +1,61 @@
-<div align="center">
+# CatchUp
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**Never miss what matters.** CatchUp reads incoming Android notifications privately on your device, organizes important updates automatically, and keeps sending persistent reminder notifications until you tap **Got It**.
 
-  <h1>Built with AI Studio</h2>
+## What It Catches
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- 📝 **Exam Updates** — midterms, finals, quizzes, viva, hall tickets, seating & results
+- 📢 **Class Updates** — postponed, rescheduled, cancelled classes & room changes
+- 🤝 **Meetings** — team syncs, Zoom/Google Meet calls, interviews & appointments
+- 📅 **Dates & Deadlines** — assignments, submissions, registrations & due dates
+- 🚨 **Urgent Alerts** — time-critical notices requiring action
+- 🎁 **Beneficial Offers** — scholarships, fee waivers, stipends, student discounts, cashback, vouchers, `% off` deals & expiring reward points
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Features
 
-</div>
+- **Persistent "Until Got It" Reminders** — Repeats unacknowledged alerts via AlarmManager (survives Doze mode and reboots) with **✅ Got It**, **💤 15m**, and **⏰ 1h** actions directly in the notification shade.
+- **Minimal, Colored Notifications** — Relevant category emojis, tinted accents, and bold color-highlighted dates and keywords in collapsed and expanded notifications.
+- **Organized Agenda** — View active alerts grouped by **Timeline** (*Today, Tomorrow, This Week, Upcoming*) or **By Topic**.
+- **Smart On-Device Rules** — Customizable keyword rules, per-app tracking modes (*Smart Filter*, *Always Track*, *Ignore*), and a built-in **Live Message Tester** with presets.
+- **100% Private & Local** — Uses Room & DataStore on your device. No account, no cloud upload, no tracking.
+- **Flexible Controls** — Configurable repeat intervals (`1m` to `1h`), pin-in-tray toggle, sound/vibration toggles, quiet hours with critical override, and resolved history with restore.
+
+## Permissions Required
+
+- **Notification Access** — Lets CatchUp read incoming notifications to detect important updates.
+- **Alert Notifications (`POST_NOTIFICATIONS`)** — Required on Android 13+ to send repeating reminders.
+- **Boot Completed (`RECEIVE_BOOT_COMPLETED`)** — Restores pending reminder alarms after a restart.
+
+## Quick Setup
+
+1. Install the latest debug APK from the **Releases** page (or build locally).
+2. Open **CatchUp** and tap **Enable Access** → turn on **CatchUp Smart Capture**.
+3. Tap **Allow Alerts** to permit reminder notifications.
+4. *(Optional)* Tap **Test Ping** in Inbox or Settings to preview the persistent notification loop.
+
+## Building Locally
+
+Requirements: **JDK 17** and Android SDK matching `compileSdk = 37` (`minSdk = 24`).
+
+```bash
+# Restore debug keystore (if building with the repo key)
+base64 --decode debug.keystore.base64 > debug.keystore
+
+# Build the debug APK
+./gradlew :app:assembleDebug
+
+# Run unit tests
+./gradlew :app:testDebugUnitTest
+```
+
+Output APK: `app/build/outputs/apk/debug/app-debug.apk`
+
+## Automated Debug Releases
+
+The workflow at `.github/workflows/release-debug-apk.yml` builds and publishes a debug APK on:
+
+- Every push to `main` (updates the `debug-latest` pre-release)
+- Every `v*` tag push (creates a versioned release, e.g., `v1.0.0`)
+- Manual trigger via **Actions → Release Debug APK → Run workflow**
+
+Each release automatically attaches the compiled APK and uses `RELEASE_NOTES.md` as the release description.

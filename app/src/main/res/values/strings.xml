@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">CatchUp</string>
+    <string name="channel_urgent_name">Persistent Alerts</string>
+    <string name="channel_urgent_desc">Repeating reminders for exams, postponed classes, meetings, and deadlines until you tap Got It.</string>
+    <string name="channel_digest_name">Captured Updates</string>
+    <string name="channel_digest_desc">Quiet summary notifications for organized updates.</string>
+    <string name="action_got_it">Got It</string>
+    <string name="action_snooze_15">Snooze 15m</string>
+    <string name="action_snooze_60">Snooze 1h</string>
+    <string name="nav_inbox">Inbox</string>
+    <string name="nav_agenda">Organized</string>
+    <string name="nav_rules">Rules</string>
+    <string name="nav_settings">Settings</string>
+    <string name="notification_listener_label">CatchUp Smart Capture</string>
+    <string name="cd_app_logo">CatchUp logo</string>
+    <string name="cd_empty_illustration">All caught up illustration</string>
+    <string name="cd_hero_banner">Organize notifications banner</string>
+    <string name="cd_search">Search notifications</string>
+    <string name="cd_close_search">Close search</string>
+    <string name="cd_add_alert">Add manual alert</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_delete">Delete item</string>
+    <string name="cd_got_it">Mark as acknowledged</string>
+    <string name="cd_snooze">Snooze reminder</string>
+    <string name="cd_pin">Pin alert</string>
+    <string name="cd_reping">Send reminder notification now</string>
+</resources>

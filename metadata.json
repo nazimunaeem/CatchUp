@@ -1,0 +1,6 @@
+{
+  "name": "CatchUp",
+  "description": "Reads incoming notifications, organizes important updates like exams, postponed classes, meetings, and dates, and sends persistent reminders until you acknowledge them.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

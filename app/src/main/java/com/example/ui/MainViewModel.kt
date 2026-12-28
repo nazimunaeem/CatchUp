@@ -1,0 +1,409 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.PingHoldApplication
+import com.example.data.AlertRepository
+import com.example.data.db.CapturedAlertEntity
+import com.example.data.db.KeywordRuleEntity
+import com.example.data.db.WatchedAppEntity
+import com.example.data.model.AlertCategory
+import com.example.data.model.AlertPriority
+import com.example.data.model.AlertStatus
+import com.example.data.model.AppWatchMode
+import com.example.data.prefs.PingHoldSettings
+import com.example.data.prefs.UserPreferencesRepository
+import com.example.domain.ParsedAlertResult
+import com.example.domain.SmartNotificationParser
+import com.example.notifications.PermissionUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+enum class AppDestination {
+    INBOX,
+    ORGANIZED,
+    RULES,
+    SETTINGS,
+}
+
+enum class AgendaGrouping {
+    TIMELINE,
+    TOPIC,
+}
+
+data class PermissionSnapshot(
+    val listenerEnabled: Boolean = false,
+    val postNotificationsGranted: Boolean = false,
+) {
+    val allReady: Boolean get() = listenerEnabled && postNotificationsGranted
+}
+
+data class MainUiState(
+    val alerts: List<CapturedAlertEntity> = emptyList(),
+    val rules: List<KeywordRuleEntity> = emptyList(),
+    val watchedApps: List<WatchedAppEntity> = emptyList(),
+    val installedApps: List<WatchedAppEntity> = emptyList(),
+    val settings: PingHoldSettings = PingHoldSettings(),
+    val permissions: PermissionSnapshot = PermissionSnapshot(),
+    val selectedCategoryFilter: AlertCategory? = null,
+    val searchQuery: String = "",
+    val agendaGrouping: AgendaGrouping = AgendaGrouping.TIMELINE,
+    val activeDetailAlertId: Long? = null,
+    val isLoading: Boolean = true,
+) {
+    val pendingAlerts: List<CapturedAlertEntity>
+        get() = alerts.filter { it.status == AlertStatus.PENDING || it.status == AlertStatus.SNOOZED }
+
+    val resolvedAlerts: List<CapturedAlertEntity>
+        get() = alerts.filter { it.status == AlertStatus.ACKNOWLEDGED || it.status == AlertStatus.IGNORED }
+
+    val urgentPendingCount: Int
+        get() = pendingAlerts.count {
+            it.priority == AlertPriority.CRITICAL || it.category == AlertCategory.EXAM || it.category == AlertCategory.CLASS_UPDATE
+        }
+
+    val offersPendingCount: Int
+        get() = pendingAlerts.count { it.category == AlertCategory.OFFER }
+
+    val filteredInboxAlerts: List<CapturedAlertEntity>
+        get() = pendingAlerts
+            .filter { selectedCategoryFilter == null || it.category == selectedCategoryFilter }
+            .filter { alert ->
+                if (searchQuery.isBlank()) true
+                else {
+                    val q = searchQuery.trim().lowercase()
+                    alert.title.lowercase().contains(q) ||
+                        alert.body.lowercase().contains(q) ||
+                        alert.sourceAppName.lowercase().contains(q) ||
+                        alert.matchedKeywords.lowercase().contains(q)
+                }
+            }
+            .sortedWith(
+                compareByDescending<CapturedAlertEntity> { it.isPinned }
+                    .thenByDescending { if (it.status == AlertStatus.PENDING) 1 else 0 }
+                    .thenByDescending { it.priority.weight }
+                    .thenByDescending { it.receivedAt },
+            )
+
+    val activeDetailAlert: CapturedAlertEntity?
+        get() = activeDetailAlertId?.let { id -> alerts.firstOrNull { it.id == id } }
+}
+
+private data class LocalUiFilterState(
+    val selectedCategory: AlertCategory? = null,
+    val searchQuery: String = "",
+    val agendaGrouping: AgendaGrouping = AgendaGrouping.TIMELINE,
+    val activeDetailAlertId: Long? = null,
+    val permissions: PermissionSnapshot = PermissionSnapshot(),
+    val installedApps: List<WatchedAppEntity> = emptyList(),
+)
+
+class MainViewModel(
+    application: Application,
+    private val repository: AlertRepository,
+    private val preferences: UserPreferencesRepository,
+) : AndroidViewModel(application) {
+
+    private val _filters = MutableStateFlow(LocalUiFilterState())
+    private val _currentTab = MutableStateFlow(AppDestination.INBOX)
+    val currentTab: StateFlow<AppDestination> = _currentTab.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    val uiState: StateFlow<MainUiState> = combine(
+        repository.allAlerts,
+        repository.allRules,
+        repository.watchedApps,
+        preferences.settings,
+        _filters,
+    ) { alerts, rules, watchedApps, settings, filter ->
+        MainUiState(
+            alerts = alerts,
+            rules = rules,
+            watchedApps = watchedApps,
+            installedApps = filter.installedApps,
+            settings = settings,
+            permissions = filter.permissions,
+            selectedCategoryFilter = filter.selectedCategory,
+            searchQuery = filter.searchQuery,
+            agendaGrouping = filter.agendaGrouping,
+            activeDetailAlertId = filter.activeDetailAlertId,
+            isLoading = false,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = MainUiState(),
+    )
+
+    init {
+        refreshPermissions()
+        loadInstalledApps()
+    }
+
+    fun selectTab(tab: AppDestination) {
+        _currentTab.value = tab
+    }
+
+    fun refreshPermissions() {
+        val ctx = getApplication<Application>()
+        val snapshot = PermissionSnapshot(
+            listenerEnabled = PermissionUtils.isNotificationListenerEnabled(ctx),
+            postNotificationsGranted = PermissionUtils.isPostNotificationsGranted(ctx),
+        )
+        _filters.value = _filters.value.copy(permissions = snapshot)
+    }
+
+    private fun loadInstalledApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val apps = PermissionUtils.queryLauncherApps(getApplication())
+            _filters.value = _filters.value.copy(installedApps = apps)
+        }
+    }
+
+    fun setCategoryFilter(category: AlertCategory?) {
+        _filters.value = _filters.value.copy(selectedCategory = category)
+    }
+
+    fun setSearchQuery(query: String) {
+        _filters.value = _filters.value.copy(searchQuery = query)
+    }
+
+    fun setAgendaGrouping(grouping: AgendaGrouping) {
+        _filters.value = _filters.value.copy(agendaGrouping = grouping)
+    }
+
+    fun openAlertDetail(alertId: Long?) {
+        _filters.value = _filters.value.copy(activeDetailAlertId = alertId)
+    }
+
+    fun handleIncomingAlertIntent(alertId: Long) {
+        if (alertId > 0L) {
+            _currentTab.value = AppDestination.INBOX
+            _filters.value = _filters.value.copy(activeDetailAlertId = alertId)
+        }
+    }
+
+    fun acknowledgeAlert(alertId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.acknowledgeAlert(alertId)
+            _snackbarEvents.tryEmit("Marked Got It — reminders stopped")
+        }
+    }
+
+    fun snoozeAlert(alertId: Long, minutes: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.snoozeAlert(alertId, minutes)
+            val label = if (minutes >= 60) "${minutes / 60}h" else "${minutes}m"
+            _snackbarEvents.tryEmit("Snoozed for $label")
+        }
+    }
+
+    fun repingNow(alertId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.repingNow(alertId)
+            _snackbarEvents.tryEmit("Reminder notification sent")
+        }
+    }
+
+    fun ignoreAlert(alertId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.ignoreAlert(alertId)
+            _snackbarEvents.tryEmit("Moved to ignored history")
+        }
+    }
+
+    fun restoreAlert(alertId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.restoreAndTrackAlert(alertId)
+            _snackbarEvents.tryEmit("Alert restored to active reminders")
+        }
+    }
+
+    fun togglePin(alert: CapturedAlertEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.togglePin(alert)
+        }
+    }
+
+    fun updateAlertDetails(
+        alert: CapturedAlertEntity,
+        category: AlertCategory,
+        priority: AlertPriority,
+        repeatMinutes: Int,
+        extractedDateText: String?,
+        userNote: String?,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateAlertDetails(
+                alert = alert,
+                category = category,
+                priority = priority,
+                repeatMinutes = repeatMinutes,
+                extractedDateText = extractedDateText,
+                userNote = userNote,
+            )
+            _snackbarEvents.tryEmit("Reminder updated")
+        }
+    }
+
+    fun deleteAlert(alertId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteAlert(alertId)
+            if (_filters.value.activeDetailAlertId == alertId) {
+                _filters.value = _filters.value.copy(activeDetailAlertId = null)
+            }
+            _snackbarEvents.tryEmit("Alert deleted")
+        }
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.clearHistory()
+            _snackbarEvents.tryEmit("Resolved history cleared")
+        }
+    }
+
+    fun createManualAlert(
+        title: String,
+        body: String,
+        sourceName: String = "Manual Reminder",
+        explicitCategory: AlertCategory? = null,
+        explicitPriority: AlertPriority? = null,
+        repeatMinutes: Int? = null,
+        fireImmediately: Boolean = true,
+    ) {
+        if (title.isBlank() && body.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val safeTitle = title.trim().ifEmpty { body.trim().take(48) }
+            repository.createManualAlert(
+                title = safeTitle,
+                body = body.trim(),
+                sourceName = sourceName.trim().ifEmpty { "Manual Reminder" },
+                explicitCategory = explicitCategory,
+                explicitPriority = explicitPriority,
+                repeatMinutes = repeatMinutes,
+                fireImmediately = fireImmediately,
+            )
+            _snackbarEvents.tryEmit("Persistent reminder activated")
+        }
+    }
+
+    fun sendTestPersistentAlert() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val settings = preferences.current()
+            repository.createManualAlert(
+                title = "Exam Update: Test Ping",
+                body = "CS301 midterm rescheduled to Tomorrow 10:30 AM. Tap Got It on the notification to stop repeats.",
+                sourceName = "CatchUp Self-Test",
+                explicitCategory = AlertCategory.EXAM,
+                explicitPriority = AlertPriority.CRITICAL,
+                repeatMinutes = settings.defaultRepeatMinutes,
+                fireImmediately = true,
+            )
+            _snackbarEvents.tryEmit("Test reminder sent — check your notification tray")
+        }
+    }
+
+    fun previewParse(text: String): ParsedAlertResult {
+        val currentRules = uiState.value.rules.ifEmpty { null }
+        return SmartNotificationParser.parse(
+            title = "",
+            body = text,
+            activeRules = currentRules,
+        )
+    }
+
+    // Keyword rules
+    fun addKeywordRule(keyword: String, category: AlertCategory, priority: AlertPriority) {
+        if (keyword.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val added = repository.addKeywordRule(keyword, category, priority)
+            _snackbarEvents.tryEmit(if (added) "Added keyword \"$keyword\"" else "Keyword already exists")
+        }
+    }
+
+    fun toggleRule(rule: KeywordRuleEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.toggleRule(rule)
+        }
+    }
+
+    fun deleteRule(rule: KeywordRuleEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteRule(rule)
+            _snackbarEvents.tryEmit("Removed \"${rule.keyword}\"")
+        }
+    }
+
+    // Watched apps
+    fun setAppMode(packageName: String, appName: String, mode: AppWatchMode) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setAppMode(packageName, appName, mode)
+        }
+    }
+
+    // Preferences
+    fun setDefaultRepeatMinutes(minutes: Int) {
+        viewModelScope.launch { preferences.setDefaultRepeatMinutes(minutes) }
+    }
+
+    fun setPinPersistentNotification(enabled: Boolean) {
+        viewModelScope.launch { preferences.setPinPersistentNotification(enabled) }
+    }
+
+    fun setSoundEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setSoundEnabled(enabled) }
+    }
+
+    fun setVibrationEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setVibrationEnabled(enabled) }
+    }
+
+    fun setQuietHoursEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setQuietHoursEnabled(enabled) }
+    }
+
+    fun setQuietHoursRange(startHour: Int, endHour: Int) {
+        viewModelScope.launch { preferences.setQuietHoursRange(startHour, endHour) }
+    }
+
+    fun setOverrideQuietForCritical(enabled: Boolean) {
+        viewModelScope.launch { preferences.setOverrideQuietForCritical(enabled) }
+    }
+
+    fun toggleAutoTrackCategory(category: AlertCategory, enabled: Boolean) {
+        viewModelScope.launch { preferences.toggleAutoTrackCategory(category, enabled) }
+    }
+
+    fun setCaptureUnmatchedMessages(enabled: Boolean) {
+        viewModelScope.launch { preferences.setCaptureUnmatchedMessages(enabled) }
+    }
+
+    companion object {
+        val Factory: ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                val app = (this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY] as PingHoldApplication)
+                MainViewModel(
+                    application = app,
+                    repository = app.container.alertRepository,
+                    preferences = app.container.preferences,
+                )
+            }
+        }
+    }
+}

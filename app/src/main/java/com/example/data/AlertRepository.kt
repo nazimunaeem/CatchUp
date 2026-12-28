@@ -1,0 +1,334 @@
+package com.example.data
+
+import android.content.Context
+import com.example.data.db.AlertDao
+import com.example.data.db.CapturedAlertEntity
+import com.example.data.db.KeywordRuleEntity
+import com.example.data.db.WatchedAppEntity
+import com.example.data.model.AlertCategory
+import com.example.data.model.AlertPriority
+import com.example.data.model.AlertStatus
+import com.example.data.model.AppWatchMode
+import com.example.data.prefs.UserPreferencesRepository
+import com.example.domain.SmartNotificationParser
+import com.example.notifications.ReminderNotifier
+import com.example.notifications.ReminderScheduler
+import kotlinx.coroutines.flow.Flow
+
+class AlertRepository(
+    private val context: Context,
+    private val dao: AlertDao,
+    private val prefs: UserPreferencesRepository,
+) {
+    val allAlerts: Flow<List<CapturedAlertEntity>> = dao.observeAllAlerts()
+    val allRules: Flow<List<KeywordRuleEntity>> = dao.observeAllRules()
+    val watchedApps: Flow<List<WatchedAppEntity>> = dao.observeWatchedApps()
+
+    fun observeAlert(id: Long): Flow<CapturedAlertEntity?> = dao.observeAlertById(id)
+
+    suspend fun ingestNotification(
+        notificationKey: String,
+        sourcePackage: String,
+        sourceAppName: String,
+        title: String,
+        body: String,
+        postedAt: Long,
+    ): Long? {
+        val watchEntry = dao.getWatchedApp(sourcePackage)
+        if (watchEntry?.mode == AppWatchMode.IGNORE) return null
+
+        // Deduplicate identical alerts received within 2 minutes
+        val recentDup = dao.findRecentDuplicate(
+            sourcePackage = sourcePackage,
+            title = title,
+            body = body,
+            sinceMillis = postedAt - 120_000L,
+        )
+        if (recentDup != null) return recentDup.id
+
+        val settings = prefs.current()
+        val enabledRules = dao.getEnabledRules()
+        val parsed = SmartNotificationParser.parse(
+            title = title,
+            body = body,
+            activeRules = enabledRules,
+            referenceTimeMillis = postedAt,
+        )
+
+        val forceTrack = watchEntry?.mode == AppWatchMode.ALWAYS_TRACK
+        val shouldTrack = forceTrack || (parsed.isImportant && settings.shouldAutoTrack(parsed.category))
+
+        if (!shouldTrack && !settings.captureUnmatchedMessages) {
+            return null
+        }
+
+        val intervalMins = settings.defaultRepeatMinutes.coerceAtLeast(1)
+        val firstReminderAt = if (shouldTrack) postedAt + intervalMins * 60_000L else null
+
+        val entity = CapturedAlertEntity(
+            notificationKey = notificationKey,
+            sourcePackage = sourcePackage,
+            sourceAppName = sourceAppName,
+            title = title,
+            body = body,
+            category = parsed.category,
+            priority = if (forceTrack && parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority,
+            extractedDateText = parsed.extractedDateText,
+            extractedEventMillis = parsed.extractedEventMillis,
+            matchedKeywords = parsed.matchedKeywords.joinToString(", "),
+            receivedAt = postedAt,
+            status = if (shouldTrack) AlertStatus.PENDING else AlertStatus.IGNORED,
+            isTracked = shouldTrack,
+            repeatIntervalMinutes = intervalMins,
+            nextReminderAt = firstReminderAt,
+            remindCount = 0,
+        )
+
+        val newId = dao.insertAlert(entity)
+
+        if (watchEntry == null) {
+            dao.upsertWatchedApp(
+                WatchedAppEntity(
+                    packageName = sourcePackage,
+                    appName = sourceAppName,
+                    mode = AppWatchMode.SMART_FILTER,
+                ),
+            )
+        }
+
+        if (shouldTrack && firstReminderAt != null) {
+            ReminderScheduler.scheduleReminder(context, newId, firstReminderAt)
+        }
+        return newId
+    }
+
+    suspend fun createManualAlert(
+        title: String,
+        body: String,
+        sourceName: String = "Manual Reminder",
+        explicitCategory: AlertCategory? = null,
+        explicitPriority: AlertPriority? = null,
+        repeatMinutes: Int? = null,
+        fireImmediately: Boolean = true,
+    ): Long {
+        val now = System.currentTimeMillis()
+        val settings = prefs.current()
+        val enabledRules = dao.getEnabledRules()
+        val parsed = SmartNotificationParser.parse(
+            title = title,
+            body = body,
+            activeRules = enabledRules,
+            referenceTimeMillis = now,
+        )
+        val interval = (repeatMinutes ?: settings.defaultRepeatMinutes).coerceIn(1, 180)
+        val nextAt = now + interval * 60_000L
+
+        val entity = CapturedAlertEntity(
+            notificationKey = "manual:$now",
+            sourcePackage = context.packageName,
+            sourceAppName = sourceName.ifBlank { "Manual Reminder" },
+            title = title.trim(),
+            body = body.trim(),
+            category = explicitCategory ?: parsed.category,
+            priority = explicitPriority ?: if (parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority,
+            extractedDateText = parsed.extractedDateText,
+            extractedEventMillis = parsed.extractedEventMillis,
+            matchedKeywords = parsed.matchedKeywords.joinToString(", "),
+            receivedAt = now,
+            status = AlertStatus.PENDING,
+            isTracked = true,
+            repeatIntervalMinutes = interval,
+            nextReminderAt = nextAt,
+            remindCount = if (fireImmediately) 1 else 0,
+        )
+        val id = dao.insertAlert(entity)
+        val saved = entity.copy(id = id)
+        if (fireImmediately) {
+            ReminderNotifier.postPersistentAlert(context, saved, settings, forceNotify = true)
+        }
+        ReminderScheduler.scheduleReminder(context, id, nextAt)
+        return id
+    }
+
+    suspend fun handleReminderTick(alertId: Long) {
+        val alert = dao.getAlertById(alertId) ?: return
+        if (!alert.isTracked) return
+        if (alert.status == AlertStatus.ACKNOWLEDGED || alert.status == AlertStatus.IGNORED) {
+            ReminderScheduler.cancelReminder(context, alertId)
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val settings = prefs.current()
+        val nextAt = now + alert.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+
+        val updated = alert.copy(
+            status = AlertStatus.PENDING,
+            snoozedUntil = null,
+            nextReminderAt = nextAt,
+            remindCount = alert.remindCount + 1,
+        )
+        dao.updateAlert(updated)
+
+        ReminderNotifier.postPersistentAlert(context, updated, settings, forceNotify = false)
+        ReminderScheduler.scheduleReminder(context, alertId, nextAt)
+    }
+
+    suspend fun acknowledgeAlert(alertId: Long) {
+        ReminderScheduler.cancelReminder(context, alertId)
+        ReminderNotifier.cancelAlertNotification(context, alertId)
+        dao.updateStatus(
+            id = alertId,
+            status = AlertStatus.ACKNOWLEDGED,
+            acknowledgedAt = System.currentTimeMillis(),
+        )
+    }
+
+    suspend fun ignoreAlert(alertId: Long) {
+        ReminderScheduler.cancelReminder(context, alertId)
+        ReminderNotifier.cancelAlertNotification(context, alertId)
+        val existing = dao.getAlertById(alertId) ?: return
+        dao.updateAlert(
+            existing.copy(
+                isTracked = false,
+                status = AlertStatus.IGNORED,
+                nextReminderAt = null,
+                snoozedUntil = null,
+            ),
+        )
+    }
+
+    suspend fun restoreAndTrackAlert(alertId: Long) {
+        val existing = dao.getAlertById(alertId) ?: return
+        val now = System.currentTimeMillis()
+        val nextAt = now + existing.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+        dao.updateAlert(
+            existing.copy(
+                isTracked = true,
+                status = AlertStatus.PENDING,
+                acknowledgedAt = null,
+                snoozedUntil = null,
+                nextReminderAt = nextAt,
+            ),
+        )
+        ReminderScheduler.scheduleReminder(context, alertId, nextAt)
+    }
+
+    suspend fun snoozeAlert(alertId: Long, minutes: Int) {
+        val existing = dao.getAlertById(alertId) ?: return
+        ReminderNotifier.cancelAlertNotification(context, alertId)
+        val triggerAt = System.currentTimeMillis() + minutes * 60_000L
+        dao.updateAlert(
+            existing.copy(
+                isTracked = true,
+                status = AlertStatus.SNOOZED,
+                snoozedUntil = triggerAt,
+                nextReminderAt = triggerAt,
+            ),
+        )
+        ReminderScheduler.scheduleReminder(context, alertId, triggerAt)
+    }
+
+    suspend fun repingNow(alertId: Long) {
+        val existing = dao.getAlertById(alertId) ?: return
+        val settings = prefs.current()
+        val now = System.currentTimeMillis()
+        val nextAt = now + existing.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val updated = existing.copy(
+            isTracked = true,
+            status = AlertStatus.PENDING,
+            snoozedUntil = null,
+            nextReminderAt = nextAt,
+            remindCount = existing.remindCount + 1,
+        )
+        dao.updateAlert(updated)
+        ReminderNotifier.postPersistentAlert(context, updated, settings, forceNotify = true)
+        ReminderScheduler.scheduleReminder(context, alertId, nextAt)
+    }
+
+    suspend fun togglePin(alert: CapturedAlertEntity) {
+        dao.updateAlert(alert.copy(isPinned = !alert.isPinned))
+    }
+
+    suspend fun updateAlertDetails(
+        alert: CapturedAlertEntity,
+        category: AlertCategory,
+        priority: AlertPriority,
+        repeatMinutes: Int,
+        extractedDateText: String?,
+        userNote: String?,
+    ) {
+        val interval = repeatMinutes.coerceIn(1, 180)
+        val nextAt = if (alert.isTracked && alert.status == AlertStatus.PENDING) {
+            System.currentTimeMillis() + interval * 60_000L
+        } else {
+            alert.nextReminderAt
+        }
+        dao.updateAlert(
+            alert.copy(
+                category = category,
+                priority = priority,
+                repeatIntervalMinutes = interval,
+                extractedDateText = extractedDateText?.trim()?.ifEmpty { null },
+                userNote = userNote?.trim()?.ifEmpty { null },
+                nextReminderAt = nextAt,
+            ),
+        )
+        if (alert.isTracked && alert.status == AlertStatus.PENDING && nextAt != null) {
+            ReminderScheduler.scheduleReminder(context, alert.id, nextAt)
+        }
+    }
+
+    suspend fun deleteAlert(alertId: Long) {
+        ReminderScheduler.cancelReminder(context, alertId)
+        ReminderNotifier.cancelAlertNotification(context, alertId)
+        dao.deleteAlertById(alertId)
+    }
+
+    suspend fun clearHistory() {
+        dao.clearResolvedHistory()
+    }
+
+    suspend fun rescheduleAllPendingReminders() {
+        val active = dao.getActiveTrackedAlerts()
+        val now = System.currentTimeMillis()
+        for (alert in active) {
+            val triggerAt = alert.nextReminderAt?.takeIf { it > now }
+                ?: (now + alert.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L)
+            ReminderScheduler.scheduleReminder(context, alert.id, triggerAt)
+        }
+    }
+
+    // Keyword Rules
+    suspend fun addKeywordRule(
+        keyword: String,
+        category: AlertCategory,
+        priority: AlertPriority,
+    ): Boolean {
+        val clean = keyword.trim().lowercase()
+        if (clean.isEmpty()) return false
+        val id = dao.insertRule(
+            KeywordRuleEntity(
+                keyword = clean,
+                targetCategory = category,
+                priority = priority,
+                enabled = true,
+                isDefault = false,
+            ),
+        )
+        return id > 0L
+    }
+
+    suspend fun toggleRule(rule: KeywordRuleEntity) {
+        dao.updateRule(rule.copy(enabled = !rule.enabled))
+    }
+
+    suspend fun deleteRule(rule: KeywordRuleEntity) {
+        dao.deleteRule(rule)
+    }
+
+    // Watched Apps
+    suspend fun setAppMode(packageName: String, appName: String, mode: AppWatchMode) {
+        dao.upsertWatchedApp(WatchedAppEntity(packageName = packageName, appName = appName, mode = mode))
+    }
+}
