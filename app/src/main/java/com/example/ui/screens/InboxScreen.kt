@@ -73,6 +73,7 @@ fun InboxScreen(
     onOpenDetail: (Long) -> Unit,
     onGotIt: (Long) -> Unit,
     onSnooze15: (Long) -> Unit,
+    onNotImportant: (Long) -> Unit,
     onEnableListener: () -> Unit,
     onRequestPostPermission: () -> Unit,
     onOpenAddDialog: () -> Unit,
@@ -299,6 +300,7 @@ fun InboxScreen(
                         onOpenDetail = { onOpenDetail(alert.id) },
                         onGotIt = { onGotIt(alert.id) },
                         onSnooze15 = { onSnooze15(alert.id) },
+                        onNotImportant = { onNotImportant(alert.id) },
                     )
                 }
             }

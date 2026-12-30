@@ -70,6 +70,7 @@ import com.example.ui.screens.AddAlertDialog
 import com.example.ui.screens.AlertDetailSheet
 import com.example.ui.screens.InboxScreen
 import com.example.ui.screens.OrganizedScreen
+import com.example.ui.screens.QuickTrainSheet
 import com.example.ui.screens.RulesScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.PingHoldTheme
@@ -313,6 +314,7 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                             onOpenDetail = viewModel::openAlertDetail,
                             onGotIt = viewModel::acknowledgeAlert,
                             onSnooze15 = { viewModel.snoozeAlert(it, 15) },
+                            onNotImportant = viewModel::openTrainerForAlert,
                             onEnableListener = openListenerSettings,
                             onRequestPostPermission = requestPostNotifications,
                             onOpenAddDialog = { showAddDialog = true },
@@ -330,6 +332,7 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                             onOpenDetail = viewModel::openAlertDetail,
                             onGotIt = viewModel::acknowledgeAlert,
                             onSnooze15 = { viewModel.snoozeAlert(it, 15) },
+                            onNotImportant = viewModel::openTrainerForAlert,
                             modifier = contentModifier,
                         )
                         AppDestination.RULES -> RulesScreen(
@@ -337,6 +340,14 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                             onAddRule = viewModel::addKeywordRule,
                             onToggleRule = viewModel::toggleRule,
                             onDeleteRule = viewModel::deleteRule,
+                            onAddMutePhrase = viewModel::addMutedPattern,
+                            onToggleMutePattern = viewModel::toggleMutedPattern,
+                            onDeleteMutePattern = viewModel::deleteMutedPattern,
+                            onToggleGroupMute = viewModel::setMutedGroupEnabled,
+                            onOpenQuickTrain = viewModel::openTrainerForAlert,
+                            onKeepQuick = { alert ->
+                                viewModel.trainKeepImportant(alert, alert.category, null)
+                            },
                             onSetAppMode = viewModel::setAppMode,
                             onPreviewParse = viewModel::previewParse,
                             onTrackParsedMessage = { text, parsed ->
@@ -371,6 +382,7 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                                 }
                                 viewModel.sendTestPersistentAlert()
                             },
+                            onScanTray = viewModel::scanCurrentTray,
                             onRestoreAlert = viewModel::restoreAlert,
                             onOpenDetail = viewModel::openAlertDetail,
                             onClearHistory = viewModel::clearHistory,
@@ -380,6 +392,20 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                 }
             }
         }
+    }
+
+    val trainAlert = uiState.activeTrainAlert
+    if (trainAlert != null) {
+        QuickTrainSheet(
+            alert = trainAlert,
+            onDismiss = { viewModel.openTrainerForAlert(null) },
+            onMarkJunk = { phrase, muteApp ->
+                viewModel.trainMarkJunk(trainAlert, phrase, muteApp)
+            },
+            onKeepImportant = { category, phrase ->
+                viewModel.trainKeepImportant(trainAlert, category, phrase)
+            },
+        )
     }
 
     val detailAlert = uiState.activeDetailAlert

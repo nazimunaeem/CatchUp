@@ -10,11 +10,13 @@ import com.example.PingHoldApplication
 import com.example.data.AlertRepository
 import com.example.data.db.CapturedAlertEntity
 import com.example.data.db.KeywordRuleEntity
+import com.example.data.db.MutedPatternEntity
 import com.example.data.db.WatchedAppEntity
 import com.example.data.model.AlertCategory
 import com.example.data.model.AlertPriority
 import com.example.data.model.AlertStatus
 import com.example.data.model.AppWatchMode
+import com.example.data.model.DefaultMutedSeeds
 import com.example.data.prefs.PingHoldSettings
 import com.example.data.prefs.UserPreferencesRepository
 import com.example.domain.ParsedAlertResult
@@ -55,6 +57,7 @@ data class MainUiState(
     val alerts: List<CapturedAlertEntity> = emptyList(),
     val rules: List<KeywordRuleEntity> = emptyList(),
     val watchedApps: List<WatchedAppEntity> = emptyList(),
+    val mutedPatterns: List<MutedPatternEntity> = emptyList(),
     val installedApps: List<WatchedAppEntity> = emptyList(),
     val settings: PingHoldSettings = PingHoldSettings(),
     val permissions: PermissionSnapshot = PermissionSnapshot(),
@@ -62,8 +65,14 @@ data class MainUiState(
     val searchQuery: String = "",
     val agendaGrouping: AgendaGrouping = AgendaGrouping.TIMELINE,
     val activeDetailAlertId: Long? = null,
+    val activeTrainAlertId: Long? = null,
     val isLoading: Boolean = true,
 ) {
+    val totalBlockedHits: Int
+        get() = mutedPatterns.sumOf { it.hitCount }
+
+    val activeTrainAlert: CapturedAlertEntity?
+        get() = activeTrainAlertId?.let { id -> alerts.firstOrNull { it.id == id } }
     val pendingAlerts: List<CapturedAlertEntity>
         get() = alerts.filter { it.status == AlertStatus.PENDING || it.status == AlertStatus.SNOOZED }
 
@@ -107,8 +116,16 @@ private data class LocalUiFilterState(
     val searchQuery: String = "",
     val agendaGrouping: AgendaGrouping = AgendaGrouping.TIMELINE,
     val activeDetailAlertId: Long? = null,
+    val activeTrainAlertId: Long? = null,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val installedApps: List<WatchedAppEntity> = emptyList(),
+)
+
+private data class DataSnapshot(
+    val alerts: List<CapturedAlertEntity>,
+    val rules: List<KeywordRuleEntity>,
+    val watchedApps: List<WatchedAppEntity>,
+    val mutedPatterns: List<MutedPatternEntity>,
 )
 
 class MainViewModel(
@@ -124,17 +141,25 @@ class MainViewModel(
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
-    val uiState: StateFlow<MainUiState> = combine(
+    private val dataSnapshot = combine(
         repository.allAlerts,
         repository.allRules,
         repository.watchedApps,
+        repository.mutedPatterns,
+    ) { alerts, rules, watchedApps, mutedPatterns ->
+        DataSnapshot(alerts, rules, watchedApps, mutedPatterns)
+    }
+
+    val uiState: StateFlow<MainUiState> = combine(
+        dataSnapshot,
         preferences.settings,
         _filters,
-    ) { alerts, rules, watchedApps, settings, filter ->
+    ) { data, settings, filter ->
         MainUiState(
-            alerts = alerts,
-            rules = rules,
-            watchedApps = watchedApps,
+            alerts = data.alerts,
+            rules = data.rules,
+            watchedApps = data.watchedApps,
+            mutedPatterns = data.mutedPatterns,
             installedApps = filter.installedApps,
             settings = settings,
             permissions = filter.permissions,
@@ -142,6 +167,7 @@ class MainViewModel(
             searchQuery = filter.searchQuery,
             agendaGrouping = filter.agendaGrouping,
             activeDetailAlertId = filter.activeDetailAlertId,
+            activeTrainAlertId = filter.activeTrainAlertId,
             isLoading = false,
         )
     }.stateIn(
@@ -319,13 +345,93 @@ class MainViewModel(
         }
     }
 
+    fun scanCurrentTray() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = com.example.notifications.PingHoldListenerService.scanCurrentTray()
+            val message = when (count) {
+                null -> "Enable Notification Access first to scan active notifications"
+                0 -> "No new notifications found in your current tray"
+                else -> "Scanned $count active notification(s) from your tray"
+            }
+            _snackbarEvents.tryEmit(message)
+        }
+    }
+
     fun previewParse(text: String): ParsedAlertResult {
         val currentRules = uiState.value.rules.ifEmpty { null }
+        val currentMutes = uiState.value.mutedPatterns.ifEmpty { null }
         return SmartNotificationParser.parse(
             title = "",
             body = text,
             activeRules = currentRules,
+            mutedPatterns = currentMutes,
         )
+    }
+
+    fun openTrainerForAlert(alertId: Long?) {
+        _filters.value = _filters.value.copy(activeTrainAlertId = alertId)
+    }
+
+    fun trainMarkJunk(
+        alert: CapturedAlertEntity,
+        phraseToMute: String?,
+        muteEntireApp: Boolean,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.trainMarkJunk(alert, phraseToMute, muteEntireApp)
+            val msg = when {
+                muteEntireApp && !phraseToMute.isNullOrBlank() -> "Muted ${alert.sourceAppName} & \"$phraseToMute\""
+                muteEntireApp -> "Muted all alerts from ${alert.sourceAppName}"
+                !phraseToMute.isNullOrBlank() -> "Blocked similar messages (\"$phraseToMute\")"
+                else -> "Marked as junk"
+            }
+            _snackbarEvents.tryEmit(msg)
+        }
+    }
+
+    fun trainKeepImportant(
+        alert: CapturedAlertEntity,
+        category: AlertCategory,
+        phraseToKeep: String?,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.trainKeepImportant(alert, category, phraseToKeep)
+            val msg = if (!phraseToKeep.isNullOrBlank()) {
+                "Keeping \"${phraseToKeep}\" as ${category.shortLabel}"
+            } else {
+                "Kept as ${category.shortLabel}"
+            }
+            _snackbarEvents.tryEmit(msg)
+        }
+    }
+
+    // Muted noise patterns
+    fun addMutedPattern(pattern: String, groupLabel: String = DefaultMutedSeeds.GROUP_CUSTOM) {
+        if (pattern.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val added = repository.addMutedPattern(pattern, groupLabel)
+            _snackbarEvents.tryEmit(if (added) "Muting \"$pattern\"" else "Already muted")
+        }
+    }
+
+    fun toggleMutedPattern(entity: MutedPatternEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.toggleMutedPattern(entity)
+        }
+    }
+
+    fun deleteMutedPattern(entity: MutedPatternEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteMutedPattern(entity)
+            _snackbarEvents.tryEmit("Removed mute \"${entity.pattern}\"")
+        }
+    }
+
+    fun setMutedGroupEnabled(groupLabel: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setMutedGroupEnabled(groupLabel, enabled)
+            _snackbarEvents.tryEmit(if (enabled) "$groupLabel filter ON" else "$groupLabel filter OFF")
+        }
     }
 
     // Keyword rules
@@ -354,6 +460,9 @@ class MainViewModel(
     fun setAppMode(packageName: String, appName: String, mode: AppWatchMode) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.setAppMode(packageName, appName, mode)
+            if (mode == AppWatchMode.IGNORE) {
+                _snackbarEvents.tryEmit("Muted $appName")
+            }
         }
     }
 

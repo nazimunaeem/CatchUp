@@ -70,6 +70,7 @@ fun SettingsScreen(
     onToggleAutoTrackCategory: (AlertCategory, Boolean) -> Unit,
     onSetCaptureUnmatched: (Boolean) -> Unit,
     onSendTestAlert: () -> Unit,
+    onScanTray: () -> Unit,
     onRestoreAlert: (Long) -> Unit,
     onOpenDetail: (Long) -> Unit,
     onClearHistory: () -> Unit,
@@ -142,6 +143,25 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Send Test Persistent Alert")
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onScanTray,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_scan_tray_button"),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Scan Current Notification Tray")
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Reads notifications still in your tray (including earlier today). Cleared notifications cannot be recovered due to Android privacy limits.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 

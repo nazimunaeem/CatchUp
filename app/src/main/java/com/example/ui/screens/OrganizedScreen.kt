@@ -56,6 +56,7 @@ fun OrganizedScreen(
     onOpenDetail: (Long) -> Unit,
     onGotIt: (Long) -> Unit,
     onSnooze15: (Long) -> Unit,
+    onNotImportant: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val active = uiState.pendingAlerts
@@ -208,6 +209,7 @@ fun OrganizedScreen(
                                 onOpenDetail = { onOpenDetail(alert.id) },
                                 onGotIt = { onGotIt(alert.id) },
                                 onSnooze15 = { onSnooze15(alert.id) },
+                                onNotImportant = { onNotImportant(alert.id) },
                             )
                         }
                     }
@@ -241,6 +243,7 @@ fun OrganizedScreen(
                                 onOpenDetail = { onOpenDetail(alert.id) },
                                 onGotIt = { onGotIt(alert.id) },
                                 onSnooze15 = { onSnooze15(alert.id) },
+                                onNotImportant = { onNotImportant(alert.id) },
                             )
                         }
                     }

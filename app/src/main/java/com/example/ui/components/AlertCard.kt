@@ -24,9 +24,11 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Snooze
+import androidx.compose.material.icons.rounded.ThumbDownOffAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -49,6 +51,7 @@ fun AlertCard(
     onOpenDetail: () -> Unit,
     onGotIt: () -> Unit,
     onSnooze15: () -> Unit,
+    onNotImportant: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val visual = alert.category.visual()
@@ -300,7 +303,24 @@ fun AlertCard(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (onNotImportant != null) {
+                            IconButton(
+                                onClick = onNotImportant,
+                                modifier = Modifier.testTag("train_junk_button_${alert.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ThumbDownOffAlt,
+                                    contentDescription = "Not important — train CatchUp",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+
                         OutlinedButton(
                             onClick = onSnooze15,
                             modifier = Modifier

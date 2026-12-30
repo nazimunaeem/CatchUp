@@ -103,4 +103,32 @@ interface AlertDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertWatchedApp(app: WatchedAppEntity)
+
+    // Muted noise patterns
+    @Query("SELECT * FROM muted_patterns ORDER BY enabled DESC, isDefault ASC, hitCount DESC, pattern ASC")
+    fun observeMutedPatterns(): Flow<List<MutedPatternEntity>>
+
+    @Query("SELECT * FROM muted_patterns WHERE enabled = 1")
+    suspend fun getEnabledMutedPatterns(): List<MutedPatternEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMutedPattern(pattern: MutedPatternEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMutedPatterns(patterns: List<MutedPatternEntity>)
+
+    @Update
+    suspend fun updateMutedPattern(pattern: MutedPatternEntity)
+
+    @Delete
+    suspend fun deleteMutedPattern(pattern: MutedPatternEntity)
+
+    @Query("UPDATE muted_patterns SET hitCount = hitCount + 1 WHERE id = :id")
+    suspend fun incrementMutedHitCount(id: Long)
+
+    @Query("UPDATE muted_patterns SET enabled = :enabled WHERE groupLabel = :groupLabel")
+    suspend fun setGroupMutedEnabled(groupLabel: String, enabled: Boolean)
+
+    @Query("DELETE FROM captured_alerts WHERE sourcePackage = :sourcePackage AND status IN ('PENDING', 'SNOOZED')")
+    suspend fun deleteActiveAlertsFromPackage(sourcePackage: String)
 }

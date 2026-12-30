@@ -13,6 +13,7 @@
 
 ## Features
 
+- **English, Bangla (বাংলা) & Banglish** — Understands Bengali script, Bengali digits (`০-৯`), Banglish keywords (`porikkha`, `class hobe na`, `pichano`, `joma`, `joruri`, `britti`, `char`), and local date/time phrases (`কাল সকাল ১০ টায়`, `ajke`, `kal`, `porshu`, `বিকাল ৪ টা`).
 - **Persistent "Until Got It" Reminders** — Repeats unacknowledged alerts via AlarmManager (survives Doze mode and reboots) with **✅ Got It**, **💤 15m**, and **⏰ 1h** actions directly in the notification shade.
 - **Minimal, Colored Notifications** — Relevant category emojis, tinted accents, and bold color-highlighted dates and keywords in collapsed and expanded notifications.
 - **Organized Agenda** — View active alerts grouped by **Timeline** (*Today, Tomorrow, This Week, Upcoming*) or **By Topic**.

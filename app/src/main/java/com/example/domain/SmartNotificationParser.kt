@@ -1,9 +1,11 @@
 package com.example.domain
 
 import com.example.data.db.KeywordRuleEntity
+import com.example.data.db.MutedPatternEntity
 import com.example.data.model.AlertCategory
 import com.example.data.model.AlertPriority
 import com.example.data.model.DefaultKeywordSeeds
+import com.example.data.model.DefaultMutedSeeds
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -15,16 +17,27 @@ data class ParsedAlertResult(
     val extractedDateText: String?,
     val extractedEventMillis: Long?,
     val isImportant: Boolean,
+    val isMutedNoise: Boolean = false,
+    val matchedMutePattern: String? = null,
+    val matchedMuteId: Long? = null,
 )
 
 /**
  * Pure Kotlin on-device notification classifier and date/time extractor.
- * Works offline on API 24+ using java.util.Calendar for zero cloud leakage.
+ * Supports English, Bangla (বাংলা script + digits), and Banglish offline on API 24+.
+ * Includes a smart noise shield to drop weather, social reactions, and muted patterns
+ * while still keeping critical academic/exam/urgent notices (e.g. "Exam postponed due to rain").
  */
 object SmartNotificationParser {
 
     private val timeRegex = Regex(
         pattern = """\b((?:1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)|([01]?\d|2[0-3]):([0-5]\d))\b""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    // Bangla / Banglish time like "সকাল ১০:৩০ টায়", "বিকাল ৪ টা", "10 tay", "9 ta"
+    private val bnTimeRegex = Regex(
+        pattern = """(সকাল|দুপুর|বিকাল|বিকেল|সন্ধ্যা|রাত|রাতে|ভোর|sokal|shokal|dupur|bikal|bikel|sondha|shondha|rat|rate|bhor)?\s*([0-2]?\d)(?::([0-5]\d))?\s*(?:টায়|টায়|টা|tay|tae|ta)\b""",
         option = RegexOption.IGNORE_CASE,
     )
 
@@ -34,8 +47,12 @@ object SmartNotificationParser {
     )
 
     private val dayMonthRegex = Regex(
-        pattern = """\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b""",
+        pattern = """(\d{1,2})(?:st|nd|rd|th|শে|ই|এ|তারিখ)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|জানুয়ারি|জানুয়ারি|ফেব্রুয়ারি|ফেব্রুয়ারি|মার্চ|এপ্রিল|মে|জুন|জুলাই|আগস্ট|সেপ্টেম্বর|অক্টোবর|নভেম্বর|ডিসেম্বর)""",
         option = RegexOption.IGNORE_CASE,
+    )
+
+    private val bnMonthDayRegex = Regex(
+        pattern = """(জানুয়ারি|জানুয়ারি|ফেব্রুয়ারি|ফেব্রুয়ারি|মার্চ|এপ্রিল|মে|জুন|জুলাই|আগস্ট|সেপ্টেম্বর|অক্টোবর|নভেম্বর|ডিসেম্বর)\s*(\d{1,2})""",
     )
 
     private val numericDateRegex = Regex(
@@ -47,27 +64,50 @@ object SmartNotificationParser {
     )
 
     private val weekdayRegex = Regex(
-        pattern = """\b(next\s+)?(monday|mon|tuesday|tue|tues|wednesday|wed|thursday|thu|thur|thurs|friday|fri|saturday|sat|sunday|sun)\b""",
+        pattern = """\b(next\s+)?(monday|mon|tuesday|tue|tues|wednesday|wed|thursday|thu|thur|thurs|friday|fri|saturday|sat|sunday|sun|shonibar|sonibar|robibar|robbar|sombar|shombar|mongolbar|budhbar|budbar|brihospotibar|brihoshotibar|shukrobar|sukrobar)\b""",
         option = RegexOption.IGNORE_CASE,
+    )
+
+    private val bnWeekdayRegex = Regex(
+        pattern = """(শনিবার|রবিবার|সোমবার|মঙ্গলবার|বুধবার|বৃহস্পতিবার|শুক্রবার)""",
     )
 
     private val relativeDayRegex = Regex(
-        pattern = """\b(today|tonight|tomorrow|tmrw|tmr|day after tomorrow)\b""",
+        pattern = """\b(today|tonight|tomorrow|tmrw|tmr|day after tomorrow|ajke|aajke|aj\s*rate|ajke\s*rate|aaj|aj|agamikal|kalke|kal|porshudin|porshu|parshu)\b""",
         option = RegexOption.IGNORE_CASE,
     )
 
+    private val bnRelativeDayRegex = Regex(
+        pattern = """(পরশুদিন|পরশু|আগামীকাল|কালকে|কাল|আজকে রাতে|আজ রাতে|আজকে|আজ)""",
+    )
+
     private val offerPatternRegex = Regex(
-        pattern = """\b(\d{1,3}\s*%\s*off|flat\s*(?:₹|\$|rs\.?|inr|usd)?\s*\d+\s*off|save\s*(?:₹|\$|rs\.?|inr|usd)?\s*\d+)\b""",
+        pattern = """(\d{1,3}\s*%\s*(?:off|ছাড়|ছাড়|char|chhar)|flat\s*(?:₹|\$|৳|rs\.?|tk\.?|bdt|inr|usd)?\s*\d+\s*(?:off|ছাড়|ছাড়|char)?|(?:save|ছাড়|ছাড়|cashback)\s*(?:₹|\$|৳|rs\.?|tk\.?|bdt|inr|usd)?\s*\d+|\d+\s*(?:টাকা|tk|taka|bdt)\s*(?:ছাড়|ছাড়|off|char|chhar|cashback))""",
         option = RegexOption.IGNORE_CASE,
+    )
+
+    // Words that indicate a bare date actually means a scheduled event/deadline (not weather/memories)
+    private val dateActionCueRegex = Regex(
+        pattern = """(\b(?:due|by|until|before|deadline|starts?|ends?|scheduled?|submit|register|pay|last\s+day|expires?|at\s+\d)\b|তারিখ|শেষ|জমা|পর্যন্ত|মধ্যে|tarikh|shesh|sesh|joma|porjonto)""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    private val stopWords = setOf(
+        "the", "and", "for", "with", "that", "this", "from", "have", "has", "was", "were",
+        "are", "but", "not", "you", "your", "our", "their", "they", "them", "she", "his",
+        "her", "its", "just", "now", "new", "out", "about", "into", "over", "after", "on",
+        "at", "in", "of", "to", "a", "an", "is", "it", "be", "by", "or", "as",
     )
 
     fun parse(
         title: String,
         body: String,
         activeRules: List<KeywordRuleEntity>? = null,
+        mutedPatterns: List<MutedPatternEntity>? = null,
         referenceTimeMillis: Long = System.currentTimeMillis(),
     ): ParsedAlertResult {
-        val combined = "$title $body".trim()
+        val rawCombined = "$title $body".trim()
+        val combined = normalizeBanglaDigits(rawCombined)
         val lower = combined.lowercase(Locale.US)
 
         val rulesToEvaluate = activeRules ?: DefaultKeywordSeeds.rules.map {
@@ -80,19 +120,25 @@ object SmartNotificationParser {
             )
         }
 
+        val mutesToEvaluate = mutedPatterns ?: DefaultMutedSeeds.patterns.mapIndexed { idx, seed ->
+            MutedPatternEntity(
+                id = (idx + 1).toLong(),
+                pattern = seed.pattern,
+                groupLabel = seed.groupLabel,
+                enabled = true,
+                isDefault = true,
+            )
+        }
+
+        // Evaluate positive keep-rules first so critical academic notices survive weak noise words
         val matched = mutableListOf<KeywordRuleEntity>()
         val categoryScores = mutableMapOf<AlertCategory, Int>()
 
         for (rule in rulesToEvaluate) {
             if (!rule.enabled) continue
-            val kw = rule.keyword.trim().lowercase(Locale.US)
+            val kw = normalizeBanglaDigits(rule.keyword).trim().lowercase(Locale.US)
             if (kw.isEmpty()) continue
-            val isHit = if (kw.contains(" ") || kw.endsWith(":")) {
-                lower.contains(kw)
-            } else {
-                Regex("""\b${Regex.escape(kw)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
-            }
-            if (isHit) {
+            if (matchesKeyword(lower, kw)) {
                 matched.add(rule)
                 val bonus = rule.priority.weight * 2
                 categoryScores[rule.targetCategory] = (categoryScores[rule.targetCategory] ?: 0) + bonus
@@ -104,7 +150,45 @@ object SmartNotificationParser {
             categoryScores[AlertCategory.OFFER] = (categoryScores[AlertCategory.OFFER] ?: 0) + 6
         }
 
-        // Priority tie-break favors postponed/exam/urgent signals when multiple categories match
+        // Check noise / muted patterns
+        var matchedMute: MutedPatternEntity? = null
+        for (mute in mutesToEvaluate) {
+            if (!mute.enabled) continue
+            val pat = normalizeBanglaDigits(mute.pattern).trim().lowercase(Locale.US)
+            if (pat.isEmpty()) continue
+            if (matchesKeyword(lower, pat)) {
+                matchedMute = mute
+                break
+            }
+        }
+
+        // Allow critical academic/exam/class/meeting/urgent updates to break through weather words
+        // (e.g. "Exam postponed tomorrow due to heavy rain" MUST still remind the user!)
+        val hasStrongOverride = matched.any {
+            it.priority == AlertPriority.CRITICAL &&
+                it.targetCategory in setOf(
+                    AlertCategory.EXAM,
+                    AlertCategory.CLASS_UPDATE,
+                    AlertCategory.MEETING,
+                    AlertCategory.DEADLINE,
+                    AlertCategory.URGENT,
+                )
+        }
+
+        if (matchedMute != null && !hasStrongOverride) {
+            return ParsedAlertResult(
+                category = AlertCategory.GENERAL,
+                priority = AlertPriority.LOW,
+                matchedKeywords = emptyList(),
+                extractedDateText = null,
+                extractedEventMillis = null,
+                isImportant = false,
+                isMutedNoise = true,
+                matchedMutePattern = matchedMute.pattern,
+                matchedMuteId = matchedMute.id.takeIf { it > 0L },
+            )
+        }
+
         val resolvedCategory = categoryScores.entries
             .maxWithOrNull(
                 compareBy<Map.Entry<AlertCategory, Int>> { it.value }
@@ -113,22 +197,35 @@ object SmartNotificationParser {
 
         val extracted = extractDateAndTime(combined, referenceTimeMillis)
         val hasDate = extracted != null
+        val hasActionCue = dateActionCueRegex.containsMatchIn(combined)
+        val hasExplicitTime = timeRegex.containsMatchIn(combined) || bnTimeRegex.containsMatchIn(combined)
 
-        // Escalate priority if there's an explicit date/time alongside a matched rule
+        // Avoid auto-nagging on vague date-only chatter like "Sunny today" or "Memories from Monday"
+        val dateCountsAsImportant = hasDate && (hasExplicitTime || hasActionCue)
+
         var resolvedPriority = matched.maxByOrNull { it.priority.weight }?.priority
             ?: if (offerSignal != null) AlertPriority.HIGH else AlertPriority.LOW
         if (hasDate && (matched.isNotEmpty() || offerSignal != null) && resolvedPriority == AlertPriority.NORMAL) {
             resolvedPriority = AlertPriority.HIGH
         }
-        if (hasDate && (lower.contains("today") || lower.contains("tonight") || lower.contains("tomorrow") || lower.contains("tmrw"))) {
-            if (resolvedCategory != AlertCategory.GENERAL) {
-                resolvedPriority = AlertPriority.CRITICAL
+
+        val isSoonKeyword = listOf(
+            "today", "tonight", "tomorrow", "tmrw",
+            "aj", "ajke", "kal", "kalke", "agamikal",
+            "আজ", "আজকে", "কাল", "কালকে", "আগামীকাল",
+        ).any { lower.contains(it) }
+
+        if (hasDate && isSoonKeyword) {
+            resolvedPriority = if (resolvedCategory != AlertCategory.GENERAL) {
+                AlertPriority.CRITICAL
+            } else if (dateCountsAsImportant) {
+                AlertPriority.NORMAL
             } else {
-                resolvedPriority = AlertPriority.NORMAL
+                AlertPriority.LOW
             }
         }
 
-        val finalCategory = if (resolvedCategory == AlertCategory.GENERAL && hasDate) {
+        val finalCategory = if (resolvedCategory == AlertCategory.GENERAL && dateCountsAsImportant) {
             AlertCategory.DEADLINE
         } else {
             resolvedCategory
@@ -138,16 +235,89 @@ object SmartNotificationParser {
             addAll(matched.map { it.keyword })
             if (offerSignal != null) add(offerSignal.trim())
         }.distinctBy { it.lowercase(Locale.US) }
-        val isImportant = matched.isNotEmpty() || hasDate || offerSignal != null
+
+        val isImportant = matched.isNotEmpty() || offerSignal != null || dateCountsAsImportant
 
         return ParsedAlertResult(
             category = finalCategory,
             priority = resolvedPriority,
             matchedKeywords = distinctKeywords,
-            extractedDateText = extracted?.first,
-            extractedEventMillis = extracted?.second,
+            extractedDateText = if (isImportant) extracted?.first else null,
+            extractedEventMillis = if (isImportant) extracted?.second else null,
             isImportant = isImportant,
+            isMutedNoise = false,
+            matchedMutePattern = null,
+            matchedMuteId = null,
         )
+    }
+
+    /**
+     * Generates clean 1–3 word candidate phrases from a notification so the Easy Trainer
+     * lets the user mute/keep similar messages in a single tap.
+     */
+    fun suggestTrainPhrases(title: String, body: String): List<String> {
+        val text = normalizeBanglaDigits("$title $body").trim()
+        val lower = text.lowercase(Locale.US)
+        val suggestions = mutableListOf<String>()
+
+        // Known high-signal noise phrases first
+        val knownTemplates = listOf(
+            "reacted to your", "reacted with", "liked your", "loved your",
+            "commented on your", "replied to your", "added to their story",
+            "friend request", "started following", "is live now", "tagged you",
+            "weather", "forecast", "temperature", "mostly cloudy", "partly cloudy",
+            "light rain", "heavy rain", "thunderstorm", "আবহাওয়া", "রিয়াক্ট",
+            "লাইক দিয়েছেন", "কমেন্ট করেছেন", "স্টোরিতে",
+        )
+        knownTemplates.forEach { tpl ->
+            if (lower.contains(tpl)) suggestions.add(tpl)
+        }
+
+        // Tokenize meaningful words & adjacent bigrams from body/title
+        val cleanTokens = text
+            .replace(Regex("""[^\p{L}\p{N}\u0980-\u09FF\s]"""), " ")
+            .split(Regex("""\s+"""))
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { token ->
+                val isBangla = token.any { it.code in 0x0980..0x09FF }
+                (isBangla && token.length >= 2) || (token.length >= 4 && token !in stopWords && !token.all { it.isDigit() })
+            }
+
+        for (i in 0 until cleanTokens.size - 1) {
+            if (suggestions.size >= 6) break
+            val bigram = "${cleanTokens[i]} ${cleanTokens[i + 1]}"
+            if (bigram !in suggestions) suggestions.add(bigram)
+        }
+        for (word in cleanTokens) {
+            if (suggestions.size >= 8) break
+            if (word !in suggestions) suggestions.add(word)
+        }
+
+        return suggestions.distinct().take(6)
+    }
+
+    private fun matchesKeyword(lowerText: String, normalizedKeyword: String): Boolean {
+        val hasNonAscii = normalizedKeyword.any { it.code > 127 }
+        // Java regex \b does not match Bengali Unicode script boundaries, so use substring checks for Bangla
+        return if (hasNonAscii || normalizedKeyword.contains(" ") || normalizedKeyword.endsWith(":")) {
+            lowerText.contains(normalizedKeyword)
+        } else {
+            Regex("""\b${Regex.escape(normalizedKeyword)}\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(lowerText)
+        }
+    }
+
+    /** Converts Bengali digits (০-৯) into ASCII digits (0-9) for reliable regex parsing. */
+    fun normalizeBanglaDigits(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            if (ch in '\u09E6'..'\u09EF') {
+                sb.append(('0'.code + (ch.code - '\u09E6'.code)).toChar())
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     private fun categoryTieBreak(category: AlertCategory): Int = when (category) {
@@ -184,22 +354,24 @@ object SmartNotificationParser {
             }
         }
 
-        // 2. Relative day keywords
+        // 2. Relative day keywords (English, Banglish & Bangla)
         if (!foundDate) {
-            relativeDayRegex.find(text)?.let { match ->
-                val token = match.value.lowercase(Locale.US)
+            val bnMatch = bnRelativeDayRegex.find(text)?.value
+            val enMatch = if (bnMatch == null) relativeDayRegex.find(text)?.value?.lowercase(Locale.US) else null
+            val token = bnMatch ?: enMatch
+            if (token != null) {
                 when {
-                    token.contains("day after tomorrow") -> {
+                    token.contains("day after tomorrow") || token.contains("porshu") || token.contains("parshu") || token.contains("পরশু") -> {
                         eventCal.add(Calendar.DAY_OF_YEAR, 2)
                         dateLabel = "In 2 days (${formatShortDate(eventCal)})"
                     }
-                    token.contains("tomorrow") || token == "tmrw" || token == "tmr" -> {
+                    token.contains("tomorrow") || token == "tmrw" || token == "tmr" || token.contains("kal") || token.contains("কাল") -> {
                         eventCal.add(Calendar.DAY_OF_YEAR, 1)
                         dateLabel = "Tomorrow"
                     }
-                    token == "tonight" -> {
+                    token == "tonight" || token.contains("rate") || token.contains("রাতে") -> {
                         dateLabel = "Tonight"
-                        if (!timeRegex.containsMatchIn(text)) {
+                        if (!timeRegex.containsMatchIn(text) && !bnTimeRegex.containsMatchIn(text)) {
                             eventCal.set(Calendar.HOUR_OF_DAY, 20)
                             eventCal.set(Calendar.MINUTE, 0)
                             foundTime = true
@@ -213,21 +385,30 @@ object SmartNotificationParser {
             }
         }
 
-        // 3. Named Month + Day ("Jan 15" / "15 Jan")
+        // 3. Named Month + Day (English & Bangla months)
         if (!foundDate) {
             val mdMatch = monthDayRegex.find(text)
             val dmMatch = dayMonthRegex.find(text)
+            val bnMdMatch = bnMonthDayRegex.find(text)
             val monthToken: String?
             val dayVal: Int?
-            if (mdMatch != null) {
-                monthToken = mdMatch.groupValues[1]
-                dayVal = mdMatch.groupValues[2].toIntOrNull()
-            } else if (dmMatch != null) {
-                dayVal = dmMatch.groupValues[1].toIntOrNull()
-                monthToken = dmMatch.groupValues[2]
-            } else {
-                monthToken = null
-                dayVal = null
+            when {
+                mdMatch != null -> {
+                    monthToken = mdMatch.groupValues[1]
+                    dayVal = mdMatch.groupValues[2].toIntOrNull()
+                }
+                dmMatch != null -> {
+                    dayVal = dmMatch.groupValues[1].toIntOrNull()
+                    monthToken = dmMatch.groupValues[2]
+                }
+                bnMdMatch != null -> {
+                    monthToken = bnMdMatch.groupValues[1]
+                    dayVal = bnMdMatch.groupValues[2].toIntOrNull()
+                }
+                else -> {
+                    monthToken = null
+                    dayVal = null
+                }
             }
             val monthIdx = monthToken?.let { parseMonthIndex(it) }
             if (monthIdx != null && dayVal != null && dayVal in 1..31) {
@@ -247,7 +428,6 @@ object SmartNotificationParser {
                 val a = match.groupValues[1].toIntOrNull() ?: return@let
                 val b = match.groupValues[2].toIntOrNull() ?: return@let
                 val yStr = match.groupValues[3]
-                // Disambiguate dd/MM vs MM/dd smartly
                 val (day, month) = if (a > 12 && b in 1..12) {
                     a to b
                 } else if (b > 12 && a in 1..12) {
@@ -270,25 +450,29 @@ object SmartNotificationParser {
             }
         }
 
-        // 5. Weekday ("Friday", "next Monday")
+        // 5. Weekday (English, Banglish & Bangla)
         if (!foundDate) {
-            weekdayRegex.find(text)?.let { match ->
-                val isNext = match.groupValues[1].isNotBlank()
-                val targetDow = parseWeekday(match.groupValues[2])
-                if (targetDow != null) {
-                    val currentDow = baseCal.get(Calendar.DAY_OF_WEEK)
-                    var daysAhead = (targetDow - currentDow + 7) % 7
-                    if (daysAhead == 0 || (isNext && daysAhead < 7)) {
-                        daysAhead += 7
-                    }
-                    eventCal.add(Calendar.DAY_OF_YEAR, daysAhead)
-                    foundDate = true
-                    dateLabel = SimpleDateFormat("EEE, MMM d", Locale.US).format(eventCal.time)
+            val bnDay = bnWeekdayRegex.find(text)?.value
+            val enMatch = if (bnDay == null) weekdayRegex.find(text) else null
+            val isNext = enMatch?.groupValues?.get(1)?.isNotBlank() == true
+            val targetDow = when {
+                bnDay != null -> parseWeekday(bnDay)
+                enMatch != null -> parseWeekday(enMatch.groupValues[2])
+                else -> null
+            }
+            if (targetDow != null) {
+                val currentDow = baseCal.get(Calendar.DAY_OF_WEEK)
+                var daysAhead = (targetDow - currentDow + 7) % 7
+                if (daysAhead == 0 || (isNext && daysAhead < 7)) {
+                    daysAhead += 7
                 }
+                eventCal.add(Calendar.DAY_OF_YEAR, daysAhead)
+                foundDate = true
+                dateLabel = SimpleDateFormat("EEE, MMM d", Locale.US).format(eventCal.time)
             }
         }
 
-        // 6. Time extraction
+        // 6. Standard time extraction (10:30 AM, 2pm, 14:00)
         timeRegex.find(text)?.let { match ->
             val amPm = match.groupValues[3].lowercase(Locale.US)
             if (amPm.isNotEmpty()) {
@@ -317,9 +501,43 @@ object SmartNotificationParser {
             }
         }
 
+        // 7. Bangla & Banglish time extraction ("সকাল ১০:৩০ টায়", "বিকাল ৪ টা", "rat 9 tay")
+        if (!foundTime) {
+            bnTimeRegex.find(text)?.let { match ->
+                val period = match.groupValues[1].lowercase(Locale.US)
+                val rawHour = match.groupValues[2].toIntOrNull() ?: return@let
+                val minute = match.groupValues[3].toIntOrNull() ?: 0
+                if (rawHour in 1..23 && minute in 0..59) {
+                    val hour24 = when {
+                        period.isNotEmpty() && listOf("বিকাল", "বিকেল", "সন্ধ্যা", "bikal", "bikel", "sondha", "shondha").any { period.contains(it) } -> {
+                            if (rawHour < 12) rawHour + 12 else rawHour
+                        }
+                        period.isNotEmpty() && listOf("রাত", "রাতে", "rat", "rate").any { period.contains(it) } -> {
+                            when {
+                                rawHour == 12 -> 0
+                                rawHour in 1..11 -> if (rawHour >= 6) rawHour + 12 else rawHour
+                                else -> rawHour
+                            }
+                        }
+                        period.isNotEmpty() && listOf("দুপুর", "dupur").any { period.contains(it) } -> {
+                            if (rawHour in 1..4) rawHour + 12 else rawHour
+                        }
+                        period.isNotEmpty() && listOf("সকাল", "ভোর", "sokal", "shokal", "bhor").any { period.contains(it) } -> {
+                            if (rawHour == 12) 0 else rawHour
+                        }
+                        else -> rawHour
+                    }
+                    eventCal.set(Calendar.HOUR_OF_DAY, hour24)
+                    eventCal.set(Calendar.MINUTE, minute)
+                    eventCal.set(Calendar.SECOND, 0)
+                    eventCal.set(Calendar.MILLISECOND, 0)
+                    foundTime = true
+                }
+            }
+        }
+
         if (!foundDate && !foundTime) return null
 
-        // Default time if date only
         if (foundDate && !foundTime) {
             eventCal.set(Calendar.HOUR_OF_DAY, 9)
             eventCal.set(Calendar.MINUTE, 0)
@@ -346,31 +564,34 @@ object SmartNotificationParser {
         return combinedLabel to eventCal.timeInMillis
     }
 
-    private fun parseMonthIndex(token: String): Int? = when (token.take(3).lowercase(Locale.US)) {
-        "jan" -> Calendar.JANUARY
-        "feb" -> Calendar.FEBRUARY
-        "mar" -> Calendar.MARCH
-        "apr" -> Calendar.APRIL
-        "may" -> Calendar.MAY
-        "jun" -> Calendar.JUNE
-        "jul" -> Calendar.JULY
-        "aug" -> Calendar.AUGUST
-        "sep" -> Calendar.SEPTEMBER
-        "oct" -> Calendar.OCTOBER
-        "nov" -> Calendar.NOVEMBER
-        "dec" -> Calendar.DECEMBER
+    private fun parseMonthIndex(token: String): Int? = when {
+        token.startsWith("jan", true) || token.contains("জানু") -> Calendar.JANUARY
+        token.startsWith("feb", true) || token.contains("ফেব্রু") -> Calendar.FEBRUARY
+        token.startsWith("mar", true) || token.contains("মার্চ") -> Calendar.MARCH
+        token.startsWith("apr", true) || token.contains("এপ্রিল") -> Calendar.APRIL
+        token.startsWith("may", true) || token == "মে" -> Calendar.MAY
+        token.startsWith("jun", true) || token.contains("জুন") -> Calendar.JUNE
+        token.startsWith("jul", true) || token.contains("জুলাই") -> Calendar.JULY
+        token.startsWith("aug", true) || token.contains("আগস্ট") -> Calendar.AUGUST
+        token.startsWith("sep", true) || token.contains("সেপ্টে") -> Calendar.SEPTEMBER
+        token.startsWith("oct", true) || token.contains("অক্টো") -> Calendar.OCTOBER
+        token.startsWith("nov", true) || token.contains("নভে") -> Calendar.NOVEMBER
+        token.startsWith("dec", true) || token.contains("ডিসে") -> Calendar.DECEMBER
         else -> null
     }
 
-    private fun parseWeekday(token: String): Int? = when (token.take(3).lowercase(Locale.US)) {
-        "mon" -> Calendar.MONDAY
-        "tue" -> Calendar.TUESDAY
-        "wed" -> Calendar.WEDNESDAY
-        "thu" -> Calendar.THURSDAY
-        "fri" -> Calendar.FRIDAY
-        "sat" -> Calendar.SATURDAY
-        "sun" -> Calendar.SUNDAY
-        else -> null
+    private fun parseWeekday(token: String): Int? {
+        val low = token.lowercase(Locale.US)
+        return when {
+            low.startsWith("mon") || low.startsWith("som") || low.startsWith("shom") || token.contains("সোম") -> Calendar.MONDAY
+            low.startsWith("tue") || low.startsWith("mongol") || token.contains("মঙ্গল") -> Calendar.TUESDAY
+            low.startsWith("wed") || low.startsWith("bud") || token.contains("বুধ") -> Calendar.WEDNESDAY
+            low.startsWith("thu") || low.startsWith("brih") || token.contains("বৃহ") -> Calendar.THURSDAY
+            low.startsWith("fri") || low.startsWith("shuk") || low.startsWith("suk") || token.contains("শুক্র") -> Calendar.FRIDAY
+            low.startsWith("sat") || low.startsWith("shon") || low.startsWith("son") || token.contains("শনি") -> Calendar.SATURDAY
+            low.startsWith("sun") || low.startsWith("rob") || token.contains("রবি") -> Calendar.SUNDAY
+            else -> null
+        }
     }
 
     private fun formatDateLabel(eventCal: Calendar, baseCal: Calendar): String {

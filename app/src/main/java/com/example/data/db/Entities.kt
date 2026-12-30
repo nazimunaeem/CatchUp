@@ -66,6 +66,19 @@ data class WatchedAppEntity(
     val mode: AppWatchMode = AppWatchMode.SMART_FILTER,
 )
 
+@Entity(
+    tableName = "muted_patterns",
+    indices = [Index(value = ["pattern"], unique = true)],
+)
+data class MutedPatternEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val pattern: String,
+    val groupLabel: String = "Custom",
+    val enabled: Boolean = true,
+    val isDefault: Boolean = false,
+    val hitCount: Int = 0,
+)
+
 class AlertTypeConverters {
     @TypeConverter
     fun fromCategory(value: AlertCategory): String = value.name

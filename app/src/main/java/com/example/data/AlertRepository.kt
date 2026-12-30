@@ -5,10 +5,12 @@ import com.example.data.db.AlertDao
 import com.example.data.db.CapturedAlertEntity
 import com.example.data.db.KeywordRuleEntity
 import com.example.data.db.WatchedAppEntity
+import com.example.data.db.MutedPatternEntity
 import com.example.data.model.AlertCategory
 import com.example.data.model.AlertPriority
 import com.example.data.model.AlertStatus
 import com.example.data.model.AppWatchMode
+import com.example.data.model.DefaultMutedSeeds
 import com.example.data.prefs.UserPreferencesRepository
 import com.example.domain.SmartNotificationParser
 import com.example.notifications.ReminderNotifier
@@ -23,6 +25,7 @@ class AlertRepository(
     val allAlerts: Flow<List<CapturedAlertEntity>> = dao.observeAllAlerts()
     val allRules: Flow<List<KeywordRuleEntity>> = dao.observeAllRules()
     val watchedApps: Flow<List<WatchedAppEntity>> = dao.observeWatchedApps()
+    val mutedPatterns: Flow<List<MutedPatternEntity>> = dao.observeMutedPatterns()
 
     fun observeAlert(id: Long): Flow<CapturedAlertEntity?> = dao.observeAlertById(id)
 
@@ -48,14 +51,21 @@ class AlertRepository(
 
         val settings = prefs.current()
         val enabledRules = dao.getEnabledRules()
+        val enabledMutes = dao.getEnabledMutedPatterns()
         val parsed = SmartNotificationParser.parse(
             title = title,
             body = body,
             activeRules = enabledRules,
+            mutedPatterns = enabledMutes,
             referenceTimeMillis = postedAt,
         )
 
         val forceTrack = watchEntry?.mode == AppWatchMode.ALWAYS_TRACK
+        if (parsed.isMutedNoise && !forceTrack) {
+            parsed.matchedMuteId?.let { dao.incrementMutedHitCount(it) }
+            return null
+        }
+
         val shouldTrack = forceTrack || (parsed.isImportant && settings.shouldAutoTrack(parsed.category))
 
         if (!shouldTrack && !settings.captureUnmatchedMessages) {
@@ -330,5 +340,76 @@ class AlertRepository(
     // Watched Apps
     suspend fun setAppMode(packageName: String, appName: String, mode: AppWatchMode) {
         dao.upsertWatchedApp(WatchedAppEntity(packageName = packageName, appName = appName, mode = mode))
+        if (mode == AppWatchMode.IGNORE) {
+            dao.deleteActiveAlertsFromPackage(packageName)
+        }
+    }
+
+    // Muted Noise Patterns & Easy Trainer
+    suspend fun addMutedPattern(
+        pattern: String,
+        groupLabel: String = DefaultMutedSeeds.GROUP_CUSTOM,
+    ): Boolean {
+        val clean = pattern.trim().lowercase()
+        if (clean.isEmpty()) return false
+        val id = dao.insertMutedPattern(
+            MutedPatternEntity(
+                pattern = clean,
+                groupLabel = groupLabel,
+                enabled = true,
+                isDefault = false,
+                hitCount = 0,
+            ),
+        )
+        return id > 0L
+    }
+
+    suspend fun toggleMutedPattern(entity: MutedPatternEntity) {
+        dao.updateMutedPattern(entity.copy(enabled = !entity.enabled))
+    }
+
+    suspend fun deleteMutedPattern(entity: MutedPatternEntity) {
+        dao.deleteMutedPattern(entity)
+    }
+
+    suspend fun setMutedGroupEnabled(groupLabel: String, enabled: Boolean) {
+        dao.setGroupMutedEnabled(groupLabel, enabled)
+    }
+
+    suspend fun trainMarkJunk(
+        alert: CapturedAlertEntity,
+        phraseToMute: String?,
+        muteEntireApp: Boolean,
+    ) {
+        ignoreAlert(alert.id)
+        if (!phraseToMute.isNullOrBlank()) {
+            addMutedPattern(phraseToMute, DefaultMutedSeeds.GROUP_CUSTOM)
+        }
+        if (muteEntireApp && alert.sourcePackage != context.packageName) {
+            setAppMode(alert.sourcePackage, alert.sourceAppName, AppWatchMode.IGNORE)
+        }
+    }
+
+    suspend fun trainKeepImportant(
+        alert: CapturedAlertEntity,
+        category: AlertCategory,
+        phraseToKeep: String?,
+    ) {
+        if (!phraseToKeep.isNullOrBlank()) {
+            addKeywordRule(phraseToKeep, category, AlertPriority.HIGH)
+        }
+        val now = System.currentTimeMillis()
+        val nextAt = now + alert.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+        dao.updateAlert(
+            alert.copy(
+                category = category,
+                priority = if (alert.priority == AlertPriority.LOW) AlertPriority.HIGH else alert.priority,
+                isTracked = true,
+                status = AlertStatus.PENDING,
+                nextReminderAt = nextAt,
+                acknowledgedAt = null,
+            ),
+        )
+        ReminderScheduler.scheduleReminder(context, alert.id, nextAt)
     }
 }

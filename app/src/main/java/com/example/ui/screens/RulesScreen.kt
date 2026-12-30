@@ -22,11 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Rule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -57,7 +53,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.db.CapturedAlertEntity
 import com.example.data.db.KeywordRuleEntity
+import com.example.data.db.MutedPatternEntity
 import com.example.data.db.WatchedAppEntity
 import com.example.data.model.AlertCategory
 import com.example.data.model.AlertPriority
@@ -67,20 +65,27 @@ import com.example.ui.MainUiState
 import com.example.ui.components.badgeLabel
 import com.example.ui.components.visual
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RulesScreen(
     uiState: MainUiState,
     onAddRule: (String, AlertCategory, AlertPriority) -> Unit,
     onToggleRule: (KeywordRuleEntity) -> Unit,
     onDeleteRule: (KeywordRuleEntity) -> Unit,
+    onAddMutePhrase: (String) -> Unit,
+    onToggleMutePattern: (MutedPatternEntity) -> Unit,
+    onDeleteMutePattern: (MutedPatternEntity) -> Unit,
+    onToggleGroupMute: (String, Boolean) -> Unit,
+    onOpenQuickTrain: (Long) -> Unit,
+    onKeepQuick: (CapturedAlertEntity) -> Unit,
     onSetAppMode: (String, String, AppWatchMode) -> Unit,
     onPreviewParse: (String) -> ParsedAlertResult,
     onTrackParsedMessage: (String, ParsedAlertResult) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var selectedSection by remember { mutableIntStateOf(0) } // 0 = Keywords, 1 = Tester, 2 = Apps
-    var showAddDialog by remember { mutableStateOf(false) }
+    // 0 = Train, 1 = Keep, 2 = Mute, 3 = Apps
+    var selectedSection by remember { mutableIntStateOf(0) }
+    var showAddRuleDialog by remember { mutableStateOf(false) }
+    var showAddMuteDialog by remember { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
         Column(
@@ -95,20 +100,20 @@ fun RulesScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Smart Rules",
+                        text = "Trainer & Rules",
                         style = MaterialTheme.typography.headlineLarge,
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "Control what CatchUp catches & repeats",
+                        text = "Teach CatchUp what to keep or ignore",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
-                if (selectedSection == 0) {
+                if (selectedSection == 1) {
                     Button(
-                        onClick = { showAddDialog = true },
+                        onClick = { showAddRuleDialog = true },
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("add_keyword_rule_button"),
@@ -116,7 +121,19 @@ fun RulesScreen(
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Rule")
+                        Text("Keep")
+                    }
+                } else if (selectedSection == 2) {
+                    Button(
+                        onClick = { showAddMuteDialog = true },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("add_mute_rule_button"),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Mute")
                     }
                 }
             }
@@ -124,53 +141,43 @@ fun RulesScreen(
             Spacer(modifier = Modifier.height(14.dp))
 
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                SegmentedButton(
-                    selected = selectedSection == 0,
-                    onClick = { selectedSection = 0 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
-                    icon = { Icon(Icons.Rounded.Rule, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("rules_tab_keywords"),
-                ) {
-                    Text("Keywords", maxLines = 1)
-                }
-                SegmentedButton(
-                    selected = selectedSection == 1,
-                    onClick = { selectedSection = 1 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
-                    icon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("rules_tab_tester"),
-                ) {
-                    Text("Tester", maxLines = 1)
-                }
-                SegmentedButton(
-                    selected = selectedSection == 2,
-                    onClick = { selectedSection = 2 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
-                    icon = { Icon(Icons.Rounded.Apps, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("rules_tab_apps"),
-                ) {
-                    Text("Apps", maxLines = 1)
+                val tabs = listOf("Train", "Keep", "Mute", "Apps")
+                tabs.forEachIndexed { index, label ->
+                    SegmentedButton(
+                        selected = selectedSection == index,
+                        onClick = { selectedSection = index },
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = tabs.size),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("rules_tab_${label.lowercase()}"),
+                    ) {
+                        Text(label, maxLines = 1)
+                    }
                 }
             }
         }
 
         when (selectedSection) {
-            0 -> KeywordsSection(
+            0 -> EasyTrainerSection(
+                uiState = uiState,
+                onOpenQuickTrain = onOpenQuickTrain,
+                onKeepQuick = onKeepQuick,
+                onToggleGroupMute = onToggleGroupMute,
+                onPreviewParse = onPreviewParse,
+                onTrackParsedMessage = onTrackParsedMessage,
+                onAddMutePhrase = onAddMutePhrase,
+            )
+            1 -> KeywordsSection(
                 rules = uiState.rules,
                 onToggleRule = onToggleRule,
                 onDeleteRule = onDeleteRule,
             )
-            1 -> MessageTesterSection(
-                onPreviewParse = onPreviewParse,
-                onTrackParsedMessage = onTrackParsedMessage,
+            2 -> MutedPatternsSection(
+                patterns = uiState.mutedPatterns,
+                onToggle = onToggleMutePattern,
+                onDelete = onDeleteMutePattern,
             )
-            2 -> WatchedAppsSection(
+            3 -> WatchedAppsSection(
                 watchedApps = uiState.watchedApps,
                 installedApps = uiState.installedApps,
                 onSetAppMode = onSetAppMode,
@@ -178,12 +185,22 @@ fun RulesScreen(
         }
     }
 
-    if (showAddDialog) {
+    if (showAddRuleDialog) {
         AddKeywordRuleDialog(
-            onDismiss = { showAddDialog = false },
+            onDismiss = { showAddRuleDialog = false },
             onAdd = { kw, cat, prio ->
                 onAddRule(kw, cat, prio)
-                showAddDialog = false
+                showAddRuleDialog = false
+            },
+        )
+    }
+
+    if (showAddMuteDialog) {
+        AddMutePhraseDialog(
+            onDismiss = { showAddMuteDialog = false },
+            onAdd = { phrase ->
+                onAddMutePhrase(phrase)
+                showAddMuteDialog = false
             },
         )
     }
@@ -299,210 +316,6 @@ private fun KeywordsSection(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun MessageTesterSection(
-    onPreviewParse: (String) -> ParsedAlertResult,
-    onTrackParsedMessage: (String, ParsedAlertResult) -> Unit,
-) {
-    var sampleText by remember { mutableStateOf("") }
-    val parsed = remember(sampleText) {
-        if (sampleText.isBlank()) null else onPreviewParse(sampleText)
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Live Message Classifier",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Paste any notice, chat text, or offer message to see how CatchUp classifies it and extracts dates locally.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    OutlinedTextField(
-                        value = sampleText,
-                        onValueChange = { sampleText = it },
-                        placeholder = { Text("Paste a message like \"Midterm postponed to Friday 10:30 AM\"…") },
-                        minLines = 3,
-                        maxLines = 5,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("message_tester_input"),
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Text(
-                        text = "Quick presets:",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        val presets = listOf(
-                            "Exam" to "CS201 midterm postponed to Friday 10:30 AM in Hall B",
-                            "Offer" to "Student discount: 50% off cloud certification voucher expires tomorrow",
-                            "Meeting" to "Project advisor Google Meet tomorrow at 3:15 PM",
-                            "Fee Waiver" to "Merit scholarship fee waiver last date 15 Jan",
-                        )
-                        presets.forEach { (label, msg) ->
-                            OutlinedButton(
-                                onClick = { sampleText = msg },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text(label, style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (parsed != null) {
-            item {
-                val visual = parsed.category.visual()
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.5.dp, visual.accent.copy(alpha = 0.5f)),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "Detection Result",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(visual.tint)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = visual.icon,
-                                    contentDescription = null,
-                                    tint = visual.accent,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = parsed.category.displayName,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = visual.accent,
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = parsed.priority.badgeLabel(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                        }
-
-                        if (parsed.extractedDateText != null) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CalendarMonth,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = "Detected date: ${parsed.extractedDateText}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                        }
-
-                        if (parsed.matchedKeywords.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                parsed.matchedKeywords.forEach { kw ->
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = kw,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        Button(
-                            onClick = {
-                                onTrackParsedMessage(sampleText, parsed)
-                                sampleText = ""
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("track_parsed_button"),
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Text("Track & Start Persistent Reminders")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun WatchedAppsSection(
     watchedApps: List<WatchedAppEntity>,
@@ -534,7 +347,7 @@ private fun WatchedAppsSection(
     ) {
         item {
             Text(
-                text = "Set how CatchUp treats each app. \"Always Track\" reminds you for every message from that app; \"Smart Filter\" uses keywords, dates, and offer detection.",
+                text = "Set an app to Ignore to stop all alerts from it (like Weather or Facebook), or Smart Filter to catch only important updates.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
@@ -625,14 +438,14 @@ private fun AddKeywordRuleDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add Keyword Rule") },
+        title = { Text("Add Keep Rule") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = keyword,
                     onValueChange = { keyword = it },
                     label = { Text("Keyword or phrase") },
-                    placeholder = { Text("e.g., voucher, lab quiz, room 302") },
+                    placeholder = { Text("e.g., voucher, lab quiz, britti") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
