@@ -18,7 +18,9 @@
 - **Minimal, Colored Notifications** — Relevant category emojis, tinted accents, and bold color-highlighted dates and keywords in collapsed and expanded notifications.
 - **Organized Agenda** — View active alerts grouped by **Timeline** (*Today, Tomorrow, This Week, Upcoming*) or **By Topic**.
 - **Smart On-Device Rules** — Customizable keyword rules, per-app tracking modes (*Smart Filter*, *Always Track*, *Ignore*), and a built-in **Live Message Tester** with presets.
-- **100% Private & Local** — Uses Room & DataStore on your device. No account, no cloud upload, no tracking.
+- **In-App Updater** — Checks GitHub Releases directly from **Settings → App Updates**, previews release notes, verifies SHA-256 & package identity, and installs downloaded APKs (zero background polling).
+- **Battery Efficient** — Fast synchronous pre-filtering, in-memory rule/mute/label caches, 5-minute coalesced Doze-friendly alarm windows, adaptive repeat backoff, and full overnight sleep during Quiet Hours.
+- **100% Private & Local Alerts** — Notification data and rules stay strictly on your device in Room & DataStore. Internet is used only when checking or downloading app updates.
 - **Flexible Controls** — Configurable repeat intervals (`1m` to `1h`), pin-in-tray toggle, sound/vibration toggles, quiet hours with critical override, and resolved history with restore.
 
 ## Permissions Required
@@ -26,6 +28,7 @@
 - **Notification Access** — Lets CatchUp read incoming notifications to detect important updates.
 - **Alert Notifications (`POST_NOTIFICATIONS`)** — Required on Android 13+ to send repeating reminders.
 - **Boot Completed (`RECEIVE_BOOT_COMPLETED`)** — Restores pending reminder alarms after a restart.
+- **Internet (`INTERNET`) & Install Packages (`REQUEST_INSTALL_PACKAGES`)** — Used only for checking, downloading, and installing app updates from GitHub Releases.
 
 ## Quick Setup
 

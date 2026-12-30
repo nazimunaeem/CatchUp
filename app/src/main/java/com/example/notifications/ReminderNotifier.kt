@@ -77,6 +77,20 @@ object ReminderNotifier {
         }
     }
 
+    fun nextQuietHoursEndMillis(settings: PingHoldSettings, nowMillis: Long = System.currentTimeMillis()): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMillis
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            set(Calendar.HOUR_OF_DAY, settings.quietEndHour)
+        }
+        if (cal.timeInMillis <= nowMillis) {
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+        }
+        return cal.timeInMillis
+    }
+
     fun postPersistentAlert(
         context: Context,
         alert: CapturedAlertEntity,

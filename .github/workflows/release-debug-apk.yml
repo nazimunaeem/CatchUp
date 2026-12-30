@@ -61,6 +61,8 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Debug APK
+        env:
+          UPDATE_REPO: ${{ github.repository }}
         run: ./gradlew :app:assembleDebug --no-daemon
 
       - name: Prepare release tag and APK filename

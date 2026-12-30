@@ -22,6 +22,10 @@ import com.example.data.prefs.UserPreferencesRepository
 import com.example.domain.ParsedAlertResult
 import com.example.domain.SmartNotificationParser
 import com.example.notifications.PermissionUtils
+import com.example.updater.AppUpdater
+import com.example.updater.UpdateCheckResult
+import com.example.updater.UpdateReleaseInfo
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,9 +53,23 @@ enum class AgendaGrouping {
 data class PermissionSnapshot(
     val listenerEnabled: Boolean = false,
     val postNotificationsGranted: Boolean = false,
+    val ignoringBatteryOptimizations: Boolean = false,
+    val canInstallUnknownApps: Boolean = false,
 ) {
     val allReady: Boolean get() = listenerEnabled && postNotificationsGranted
 }
+
+data class UpdateUiState(
+    val isChecking: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val availableRelease: UpdateReleaseInfo? = null,
+    val downloadedApkPath: String? = null,
+    val downloadedSha256: String? = null,
+    val statusMessage: String? = null,
+    val isError: Boolean = false,
+    val isUpToDate: Boolean = false,
+)
 
 data class MainUiState(
     val alerts: List<CapturedAlertEntity> = emptyList(),
@@ -61,6 +79,7 @@ data class MainUiState(
     val installedApps: List<WatchedAppEntity> = emptyList(),
     val settings: PingHoldSettings = PingHoldSettings(),
     val permissions: PermissionSnapshot = PermissionSnapshot(),
+    val updateState: UpdateUiState = UpdateUiState(),
     val selectedCategoryFilter: AlertCategory? = null,
     val searchQuery: String = "",
     val agendaGrouping: AgendaGrouping = AgendaGrouping.TIMELINE,
@@ -68,6 +87,12 @@ data class MainUiState(
     val activeTrainAlertId: Long? = null,
     val isLoading: Boolean = true,
 ) {
+    val effectiveUpdateRepo: String
+        get() = AppUpdater.normalizeRepo(settings.updateRepo) ?: AppUpdater.defaultRepo()
+
+    val hasUpdateAvailable: Boolean
+        get() = updateState.availableRelease != null
+
     val totalBlockedHits: Int
         get() = mutedPatterns.sumOf { it.hitCount }
 
@@ -119,6 +144,7 @@ private data class LocalUiFilterState(
     val activeTrainAlertId: Long? = null,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val installedApps: List<WatchedAppEntity> = emptyList(),
+    val updateState: UpdateUiState = UpdateUiState(),
 )
 
 private data class DataSnapshot(
@@ -163,6 +189,7 @@ class MainViewModel(
             installedApps = filter.installedApps,
             settings = settings,
             permissions = filter.permissions,
+            updateState = filter.updateState,
             selectedCategoryFilter = filter.selectedCategory,
             searchQuery = filter.searchQuery,
             agendaGrouping = filter.agendaGrouping,
@@ -176,13 +203,19 @@ class MainViewModel(
         initialValue = MainUiState(),
     )
 
+    @Volatile
+    private var installedAppsLoaded = false
+
     init {
         refreshPermissions()
-        loadInstalledApps()
+        maybeAutoCheckUpdates()
     }
 
     fun selectTab(tab: AppDestination) {
         _currentTab.value = tab
+        if (tab == AppDestination.RULES) {
+            ensureInstalledAppsLoaded()
+        }
     }
 
     fun refreshPermissions() {
@@ -190,14 +223,31 @@ class MainViewModel(
         val snapshot = PermissionSnapshot(
             listenerEnabled = PermissionUtils.isNotificationListenerEnabled(ctx),
             postNotificationsGranted = PermissionUtils.isPostNotificationsGranted(ctx),
+            ignoringBatteryOptimizations = PermissionUtils.isIgnoringBatteryOptimizations(ctx),
+            canInstallUnknownApps = AppUpdater.canRequestPackageInstalls(ctx),
         )
         _filters.value = _filters.value.copy(permissions = snapshot)
     }
 
-    private fun loadInstalledApps() {
+    private fun ensureInstalledAppsLoaded() {
+        if (installedAppsLoaded) return
+        installedAppsLoaded = true
         viewModelScope.launch(Dispatchers.IO) {
             val apps = PermissionUtils.queryLauncherApps(getApplication())
             _filters.value = _filters.value.copy(installedApps = apps)
+        }
+    }
+
+    private fun maybeAutoCheckUpdates() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = preferences.current()
+            if (!current.autoCheckUpdates) return@launch
+            val now = System.currentTimeMillis()
+            val oneDayMs = 24L * 60L * 60L * 1000L
+            if (now - current.lastUpdateCheckMillis < oneDayMs) return@launch
+            val repo = AppUpdater.normalizeRepo(current.updateRepo) ?: AppUpdater.defaultRepo()
+            if (repo.isBlank()) return@launch
+            checkForUpdatesInternal(repo = repo, includePrereleases = current.includePrereleaseUpdates, silentIfCurrent = true)
         }
     }
 
@@ -501,6 +551,177 @@ class MainViewModel(
 
     fun setCaptureUnmatchedMessages(enabled: Boolean) {
         viewModelScope.launch { preferences.setCaptureUnmatchedMessages(enabled) }
+    }
+
+    fun setBatterySaverEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            preferences.setBatterySaverEnabled(enabled)
+            repository.rescheduleAllPendingReminders()
+        }
+    }
+
+    fun setAdaptiveBackoffEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAdaptiveBackoffEnabled(enabled) }
+    }
+
+    // In-app updater
+    fun saveUpdateRepo(rawInput: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val normalized = AppUpdater.normalizeRepo(rawInput)
+            if (rawInput.isNotBlank() && normalized == null) {
+                _snackbarEvents.tryEmit("Use format owner/repo or a GitHub repo URL")
+                return@launch
+            }
+            preferences.setUpdateRepo(normalized.orEmpty())
+            _filters.value = _filters.value.copy(updateState = UpdateUiState())
+            if (!normalized.isNullOrBlank()) {
+                checkForUpdatesInternal(
+                    repo = normalized,
+                    includePrereleases = preferences.current().includePrereleaseUpdates,
+                    silentIfCurrent = false,
+                )
+            }
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAutoCheckUpdates(enabled) }
+    }
+
+    fun setIncludePrereleaseUpdates(enabled: Boolean) {
+        viewModelScope.launch { preferences.setIncludePrereleaseUpdates(enabled) }
+    }
+
+    fun checkForUpdates() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = preferences.current()
+            val repo = AppUpdater.normalizeRepo(current.updateRepo) ?: AppUpdater.defaultRepo()
+            if (repo.isBlank()) {
+                _filters.value = _filters.value.copy(
+                    updateState = UpdateUiState(
+                        statusMessage = "Set your GitHub repository (owner/repo) first.",
+                        isError = true,
+                    ),
+                )
+                return@launch
+            }
+            checkForUpdatesInternal(
+                repo = repo,
+                includePrereleases = current.includePrereleaseUpdates,
+                silentIfCurrent = false,
+            )
+        }
+    }
+
+    private suspend fun checkForUpdatesInternal(
+        repo: String,
+        includePrereleases: Boolean,
+        silentIfCurrent: Boolean,
+    ) {
+        _filters.value = _filters.value.copy(
+            updateState = _filters.value.updateState.copy(
+                isChecking = true,
+                statusMessage = null,
+                isError = false,
+                isUpToDate = false,
+            ),
+        )
+        preferences.setLastUpdateCheckMillis(System.currentTimeMillis())
+
+        when (val result = AppUpdater.checkForUpdate(repoInput = repo, includePrereleases = includePrereleases)) {
+            is UpdateCheckResult.UpdateAvailable -> {
+                _filters.value = _filters.value.copy(
+                    updateState = UpdateUiState(
+                        availableRelease = result.release,
+                        statusMessage = "Version ${result.release.versionName} is ready to download.",
+                    ),
+                )
+                if (silentIfCurrent) {
+                    _snackbarEvents.tryEmit("CatchUp ${result.release.versionName} available in Settings")
+                }
+            }
+            is UpdateCheckResult.UpToDate -> {
+                _filters.value = _filters.value.copy(
+                    updateState = UpdateUiState(
+                        statusMessage = if (silentIfCurrent) null else "You're on the latest version (v${result.currentVersion}).",
+                        isUpToDate = !silentIfCurrent,
+                    ),
+                )
+            }
+            is UpdateCheckResult.Error -> {
+                _filters.value = _filters.value.copy(
+                    updateState = UpdateUiState(
+                        statusMessage = if (silentIfCurrent) null else result.message,
+                        isError = !silentIfCurrent,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun downloadAvailableUpdate() {
+        val release = _filters.value.updateState.availableRelease ?: return
+        if (_filters.value.updateState.isDownloading) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _filters.value = _filters.value.copy(
+                updateState = _filters.value.updateState.copy(
+                    isDownloading = true,
+                    downloadProgress = 0f,
+                    downloadedApkPath = null,
+                    downloadedSha256 = null,
+                    statusMessage = "Downloading ${release.apkName}...",
+                    isError = false,
+                ),
+            )
+            val result = AppUpdater.downloadApk(
+                context = getApplication(),
+                release = release,
+                onProgress = { progress ->
+                    val current = _filters.value.updateState
+                    _filters.value = _filters.value.copy(
+                        updateState = current.copy(downloadProgress = progress),
+                    )
+                },
+            )
+            result.fold(
+                onSuccess = { downloaded ->
+                    _filters.value = _filters.value.copy(
+                        updateState = _filters.value.updateState.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadedApkPath = downloaded.apkFile.absolutePath,
+                            downloadedSha256 = downloaded.sha256,
+                            statusMessage = "Download verified. Tap Install Update to finish.",
+                            isError = false,
+                        ),
+                    )
+                    refreshPermissions()
+                    if (AppUpdater.canRequestPackageInstalls(getApplication())) {
+                        AppUpdater.launchApkInstaller(getApplication(), downloaded.apkFile)
+                    }
+                },
+                onFailure = { error ->
+                    _filters.value = _filters.value.copy(
+                        updateState = _filters.value.updateState.copy(
+                            isDownloading = false,
+                            downloadProgress = 0f,
+                            statusMessage = error.message ?: "Download failed.",
+                            isError = true,
+                        ),
+                    )
+                },
+            )
+        }
+    }
+
+    fun installDownloadedUpdate() {
+        val path = _filters.value.updateState.downloadedApkPath ?: return
+        val file = File(path)
+        val launched = AppUpdater.launchApkInstaller(getApplication(), file)
+        if (!launched) {
+            _snackbarEvents.tryEmit("Could not open installer — please allow app installs in Settings")
+        }
     }
 
     companion object {

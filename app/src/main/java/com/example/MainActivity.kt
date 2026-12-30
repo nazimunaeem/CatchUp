@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.notifications.PermissionUtils
 import com.example.notifications.ReminderNotifier
+import com.example.updater.AppUpdater
 import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
 import com.example.ui.screens.AddAlertDialog
@@ -178,6 +179,7 @@ private fun PingHoldApp(viewModel: MainViewModel) {
             label = stringResource(R.string.nav_settings),
             selectedIcon = Icons.Rounded.Tune,
             unselectedIcon = Icons.Outlined.Tune,
+            showDot = uiState.hasUpdateAvailable,
         ),
     )
 
@@ -219,14 +221,18 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                                 selected = selected,
                                 onClick = { viewModel.selectTab(item.destination) },
                                 icon = {
-                                    if (item.badgeCount > 0) {
+                                    if (item.badgeCount > 0 || item.showDot) {
                                         BadgedBox(
                                             badge = {
-                                                Badge(
-                                                    containerColor = MaterialTheme.colorScheme.secondary,
-                                                    contentColor = MaterialTheme.colorScheme.onSecondary,
-                                                ) {
-                                                    Text(if (item.badgeCount > 99) "99+" else "${item.badgeCount}")
+                                                if (item.badgeCount > 0) {
+                                                    Badge(
+                                                        containerColor = MaterialTheme.colorScheme.secondary,
+                                                        contentColor = MaterialTheme.colorScheme.onSecondary,
+                                                    ) {
+                                                        Text(if (item.badgeCount > 99) "99+" else "${item.badgeCount}")
+                                                    }
+                                                } else {
+                                                    Badge(containerColor = MaterialTheme.colorScheme.tertiary)
                                                 }
                                             },
                                         ) {
@@ -266,14 +272,18 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                                 selected = selected,
                                 onClick = { viewModel.selectTab(item.destination) },
                                 icon = {
-                                    if (item.badgeCount > 0) {
+                                    if (item.badgeCount > 0 || item.showDot) {
                                         BadgedBox(
                                             badge = {
-                                                Badge(
-                                                    containerColor = MaterialTheme.colorScheme.secondary,
-                                                    contentColor = MaterialTheme.colorScheme.onSecondary,
-                                                ) {
-                                                    Text("${item.badgeCount}")
+                                                if (item.badgeCount > 0) {
+                                                    Badge(
+                                                        containerColor = MaterialTheme.colorScheme.secondary,
+                                                        contentColor = MaterialTheme.colorScheme.onSecondary,
+                                                    ) {
+                                                        Text("${item.badgeCount}")
+                                                    }
+                                                } else {
+                                                    Badge(containerColor = MaterialTheme.colorScheme.tertiary)
                                                 }
                                             },
                                         ) {
@@ -376,6 +386,16 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                             onSetOverrideCritical = viewModel::setOverrideQuietForCritical,
                             onToggleAutoTrackCategory = viewModel::toggleAutoTrackCategory,
                             onSetCaptureUnmatched = viewModel::setCaptureUnmatchedMessages,
+                            onSetBatterySaver = viewModel::setBatterySaverEnabled,
+                            onSetAdaptiveBackoff = viewModel::setAdaptiveBackoffEnabled,
+                            onOpenBatterySettings = { PermissionUtils.openBatteryOptimizationSettings(context) },
+                            onSaveUpdateRepo = viewModel::saveUpdateRepo,
+                            onCheckForUpdates = viewModel::checkForUpdates,
+                            onDownloadUpdate = viewModel::downloadAvailableUpdate,
+                            onInstallDownloadedUpdate = viewModel::installDownloadedUpdate,
+                            onOpenInstallPermission = { AppUpdater.openInstallUnknownAppsSettings(context) },
+                            onSetAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+                            onSetIncludePrereleases = viewModel::setIncludePrereleaseUpdates,
                             onSendTestAlert = {
                                 if (!uiState.permissions.postNotificationsGranted) {
                                     requestPostNotifications()
@@ -462,4 +482,5 @@ private data class NavItem(
     val selectedIcon: androidx.compose.ui.graphics.vector.ImageVector,
     val unselectedIcon: androidx.compose.ui.graphics.vector.ImageVector,
     val badgeCount: Int = 0,
+    val showDot: Boolean = false,
 )

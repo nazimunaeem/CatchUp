@@ -6,6 +6,8 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AlertCategory
@@ -29,6 +31,14 @@ data class PingHoldSettings(
     val overrideQuietForCritical: Boolean = true,
     val autoTrackCategories: Set<String> = DefaultKeywordSeeds.autoTrackedCategories,
     val captureUnmatchedMessages: Boolean = true,
+    // Battery efficiency settings
+    val batterySaverEnabled: Boolean = true,
+    val adaptiveBackoffEnabled: Boolean = true,
+    // In-app updater settings
+    val updateRepo: String = "",
+    val autoCheckUpdates: Boolean = false,
+    val includePrereleaseUpdates: Boolean = false,
+    val lastUpdateCheckMillis: Long = 0L,
 ) {
     fun shouldAutoTrack(category: AlertCategory): Boolean =
         autoTrackCategories.contains(category.name)
@@ -46,6 +56,12 @@ class UserPreferencesRepository(private val context: Context) {
         val OVERRIDE_QUIET_CRITICAL = booleanPreferencesKey("override_quiet_critical")
         val AUTO_TRACK_CATEGORIES = stringSetPreferencesKey("auto_track_categories")
         val CAPTURE_UNMATCHED = booleanPreferencesKey("capture_unmatched")
+        val BATTERY_SAVER_ENABLED = booleanPreferencesKey("battery_saver_enabled")
+        val ADAPTIVE_BACKOFF_ENABLED = booleanPreferencesKey("adaptive_backoff_enabled")
+        val UPDATE_REPO = stringPreferencesKey("update_repo")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val INCLUDE_PRERELEASE_UPDATES = booleanPreferencesKey("include_prerelease_updates")
+        val LAST_UPDATE_CHECK_MILLIS = longPreferencesKey("last_update_check_millis")
     }
 
     val settings: Flow<PingHoldSettings> = context.pingHoldDataStore.data.map { prefs ->
@@ -61,6 +77,12 @@ class UserPreferencesRepository(private val context: Context) {
             autoTrackCategories = prefs[Keys.AUTO_TRACK_CATEGORIES]
                 ?: DefaultKeywordSeeds.autoTrackedCategories,
             captureUnmatchedMessages = prefs[Keys.CAPTURE_UNMATCHED] ?: true,
+            batterySaverEnabled = prefs[Keys.BATTERY_SAVER_ENABLED] ?: true,
+            adaptiveBackoffEnabled = prefs[Keys.ADAPTIVE_BACKOFF_ENABLED] ?: true,
+            updateRepo = prefs[Keys.UPDATE_REPO].orEmpty(),
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: false,
+            includePrereleaseUpdates = prefs[Keys.INCLUDE_PRERELEASE_UPDATES] ?: false,
+            lastUpdateCheckMillis = prefs[Keys.LAST_UPDATE_CHECK_MILLIS] ?: 0L,
         )
     }
 
@@ -108,5 +130,29 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setCaptureUnmatchedMessages(enabled: Boolean) {
         context.pingHoldDataStore.edit { it[Keys.CAPTURE_UNMATCHED] = enabled }
+    }
+
+    suspend fun setBatterySaverEnabled(enabled: Boolean) {
+        context.pingHoldDataStore.edit { it[Keys.BATTERY_SAVER_ENABLED] = enabled }
+    }
+
+    suspend fun setAdaptiveBackoffEnabled(enabled: Boolean) {
+        context.pingHoldDataStore.edit { it[Keys.ADAPTIVE_BACKOFF_ENABLED] = enabled }
+    }
+
+    suspend fun setUpdateRepo(repo: String) {
+        context.pingHoldDataStore.edit { it[Keys.UPDATE_REPO] = repo.trim() }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.pingHoldDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun setIncludePrereleaseUpdates(enabled: Boolean) {
+        context.pingHoldDataStore.edit { it[Keys.INCLUDE_PRERELEASE_UPDATES] = enabled }
+    }
+
+    suspend fun setLastUpdateCheckMillis(timestamp: Long) {
+        context.pingHoldDataStore.edit { it[Keys.LAST_UPDATE_CHECK_MILLIS] = timestamp }
     }
 }

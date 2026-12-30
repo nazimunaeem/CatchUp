@@ -129,6 +129,9 @@ interface AlertDao {
     @Query("UPDATE muted_patterns SET enabled = :enabled WHERE groupLabel = :groupLabel")
     suspend fun setGroupMutedEnabled(groupLabel: String, enabled: Boolean)
 
+    @Query("SELECT id FROM captured_alerts WHERE sourcePackage = :sourcePackage AND status IN ('PENDING', 'SNOOZED')")
+    suspend fun getActiveAlertIdsFromPackage(sourcePackage: String): List<Long>
+
     @Query("DELETE FROM captured_alerts WHERE sourcePackage = :sourcePackage AND status IN ('PENDING', 'SNOOZED')")
     suspend fun deleteActiveAlertsFromPackage(sourcePackage: String)
 }

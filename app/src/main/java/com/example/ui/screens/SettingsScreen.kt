@@ -69,6 +69,16 @@ fun SettingsScreen(
     onSetOverrideCritical: (Boolean) -> Unit,
     onToggleAutoTrackCategory: (AlertCategory, Boolean) -> Unit,
     onSetCaptureUnmatched: (Boolean) -> Unit,
+    onSetBatterySaver: (Boolean) -> Unit,
+    onSetAdaptiveBackoff: (Boolean) -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onSaveUpdateRepo: (String) -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onInstallDownloadedUpdate: () -> Unit,
+    onOpenInstallPermission: () -> Unit,
+    onSetAutoCheckUpdates: (Boolean) -> Unit,
+    onSetIncludePrereleases: (Boolean) -> Unit,
     onSendTestAlert: () -> Unit,
     onScanTray: () -> Unit,
     onRestoreAlert: (Long) -> Unit,
@@ -301,6 +311,34 @@ fun SettingsScreen(
                     )
                 }
             }
+        }
+
+        // Battery Efficiency
+        item {
+            BatteryEfficiencyCard(
+                settings = settings,
+                ignoringBatteryOptimizations = uiState.permissions.ignoringBatteryOptimizations,
+                onSetBatterySaver = onSetBatterySaver,
+                onSetAdaptiveBackoff = onSetAdaptiveBackoff,
+                onOpenBatterySettings = onOpenBatterySettings,
+            )
+        }
+
+        // In-App Updates
+        item {
+            AppUpdatesCard(
+                settings = settings,
+                effectiveRepo = uiState.effectiveUpdateRepo,
+                updateState = uiState.updateState,
+                canInstallUnknownApps = uiState.permissions.canInstallUnknownApps,
+                onSaveRepo = onSaveUpdateRepo,
+                onCheckForUpdates = onCheckForUpdates,
+                onDownloadUpdate = onDownloadUpdate,
+                onInstallDownloaded = onInstallDownloadedUpdate,
+                onOpenInstallPermission = onOpenInstallPermission,
+                onSetAutoCheckUpdates = onSetAutoCheckUpdates,
+                onSetIncludePrereleases = onSetIncludePrereleases,
+            )
         }
 
         // Resolved History

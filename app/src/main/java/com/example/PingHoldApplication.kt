@@ -5,9 +5,11 @@ import com.example.data.AlertRepository
 import com.example.data.db.PingHoldDatabase
 import com.example.data.prefs.UserPreferencesRepository
 import com.example.notifications.ReminderNotifier
+import com.example.updater.AppUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class AppContainer(application: Application) {
@@ -32,7 +34,10 @@ class PingHoldApplication : Application() {
         ReminderNotifier.ensureChannels(this)
         appScope.launch {
             container.database.ensureDefaultRulesSeeded()
+            val apps = container.alertRepository.watchedApps.first()
+            container.alertRepository.warmIgnoredPackagesCache(apps)
             container.alertRepository.rescheduleAllPendingReminders()
+            AppUpdater.cleanupOldDownloads(this@PingHoldApplication)
         }
     }
 }

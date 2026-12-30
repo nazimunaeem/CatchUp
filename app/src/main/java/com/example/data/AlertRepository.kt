@@ -4,18 +4,21 @@ import android.content.Context
 import com.example.data.db.AlertDao
 import com.example.data.db.CapturedAlertEntity
 import com.example.data.db.KeywordRuleEntity
-import com.example.data.db.WatchedAppEntity
 import com.example.data.db.MutedPatternEntity
+import com.example.data.db.WatchedAppEntity
 import com.example.data.model.AlertCategory
 import com.example.data.model.AlertPriority
 import com.example.data.model.AlertStatus
 import com.example.data.model.AppWatchMode
 import com.example.data.model.DefaultMutedSeeds
+import com.example.data.prefs.PingHoldSettings
 import com.example.data.prefs.UserPreferencesRepository
 import com.example.domain.SmartNotificationParser
 import com.example.notifications.ReminderNotifier
 import com.example.notifications.ReminderScheduler
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class AlertRepository(
     private val context: Context,
@@ -27,6 +30,80 @@ class AlertRepository(
     val watchedApps: Flow<List<WatchedAppEntity>> = dao.observeWatchedApps()
     val mutedPatterns: Flow<List<MutedPatternEntity>> = dao.observeMutedPatterns()
 
+    // In-memory filter caches dramatically reduce SQLite reads & flash I/O per incoming notification
+    private val cacheMutex = Mutex()
+    @Volatile
+    private var cachedRules: List<KeywordRuleEntity>? = null
+    @Volatile
+    private var cachedMutes: List<MutedPatternEntity>? = null
+    @Volatile
+    private var cachedApps: MutableMap<String, WatchedAppEntity>? = null
+    @Volatile
+    private var ignoredPackages: Set<String> = emptySet()
+
+    fun isPackageIgnoredFast(packageName: String): Boolean = packageName in ignoredPackages
+
+    fun invalidateRuleCache() {
+        cachedRules = null
+    }
+
+    fun invalidateMuteCache() {
+        cachedMutes = null
+    }
+
+    fun invalidateAppCache() {
+        cachedApps = null
+    }
+
+    private suspend fun getEnabledRulesCached(): List<KeywordRuleEntity> {
+        cachedRules?.let { return it }
+        return cacheMutex.withLock {
+            cachedRules ?: dao.getEnabledRules().also { cachedRules = it }
+        }
+    }
+
+    private suspend fun getEnabledMutesCached(): List<MutedPatternEntity> {
+        cachedMutes?.let { return it }
+        return cacheMutex.withLock {
+            cachedMutes ?: dao.getEnabledMutedPatterns().also { cachedMutes = it }
+        }
+    }
+
+    private suspend fun getWatchedAppCached(packageName: String): WatchedAppEntity? {
+        val map = cachedApps
+        if (map != null) return map[packageName]
+        return cacheMutex.withLock {
+            val loaded = cachedApps ?: run {
+                val existing = dao.getWatchedApp(packageName)
+                val seedMap = mutableMapOf<String, WatchedAppEntity>()
+                if (existing != null) seedMap[existing.packageName] = existing
+                cachedApps = seedMap
+                seedMap
+            }
+            loaded[packageName] ?: dao.getWatchedApp(packageName)?.also {
+                loaded[packageName] = it
+                if (it.mode == AppWatchMode.IGNORE) {
+                    ignoredPackages = ignoredPackages + packageName
+                }
+            }
+        }
+    }
+
+    suspend fun warmIgnoredPackagesCache(apps: List<WatchedAppEntity>) {
+        cacheMutex.withLock {
+            val map = mutableMapOf<String, WatchedAppEntity>()
+            val ignored = mutableSetOf<String>()
+            for (app in apps) {
+                map[app.packageName] = app
+                if (app.mode == AppWatchMode.IGNORE) {
+                    ignored.add(app.packageName)
+                }
+            }
+            cachedApps = map
+            ignoredPackages = ignored
+        }
+    }
+
     fun observeAlert(id: Long): Flow<CapturedAlertEntity?> = dao.observeAlertById(id)
 
     suspend fun ingestNotification(
@@ -37,8 +114,13 @@ class AlertRepository(
         body: String,
         postedAt: Long,
     ): Long? {
-        val watchEntry = dao.getWatchedApp(sourcePackage)
-        if (watchEntry?.mode == AppWatchMode.IGNORE) return null
+        if (isPackageIgnoredFast(sourcePackage)) return null
+
+        val watchEntry = getWatchedAppCached(sourcePackage)
+        if (watchEntry?.mode == AppWatchMode.IGNORE) {
+            ignoredPackages = ignoredPackages + sourcePackage
+            return null
+        }
 
         // Deduplicate identical alerts received within 2 minutes
         val recentDup = dao.findRecentDuplicate(
@@ -50,8 +132,8 @@ class AlertRepository(
         if (recentDup != null) return recentDup.id
 
         val settings = prefs.current()
-        val enabledRules = dao.getEnabledRules()
-        val enabledMutes = dao.getEnabledMutedPatterns()
+        val enabledRules = getEnabledRulesCached()
+        val enabledMutes = getEnabledMutesCached()
         val parsed = SmartNotificationParser.parse(
             title = title,
             body = body,
@@ -73,7 +155,19 @@ class AlertRepository(
         }
 
         val intervalMins = settings.defaultRepeatMinutes.coerceAtLeast(1)
-        val firstReminderAt = if (shouldTrack) postedAt + intervalMins * 60_000L else null
+        val priority = if (forceTrack && parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority
+        val firstReminderAt = if (shouldTrack) {
+            computeNextTriggerMillis(
+                nowMillis = postedAt,
+                baseIntervalMinutes = intervalMins,
+                remindCount = 0,
+                priority = priority,
+                settings = settings,
+                respectQuietHours = true,
+            )
+        } else {
+            null
+        }
 
         val entity = CapturedAlertEntity(
             notificationKey = notificationKey,
@@ -82,7 +176,7 @@ class AlertRepository(
             title = title,
             body = body,
             category = parsed.category,
-            priority = if (forceTrack && parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority,
+            priority = priority,
             extractedDateText = parsed.extractedDateText,
             extractedEventMillis = parsed.extractedEventMillis,
             matchedKeywords = parsed.matchedKeywords.joinToString(", "),
@@ -97,17 +191,22 @@ class AlertRepository(
         val newId = dao.insertAlert(entity)
 
         if (watchEntry == null) {
-            dao.upsertWatchedApp(
-                WatchedAppEntity(
-                    packageName = sourcePackage,
-                    appName = sourceAppName,
-                    mode = AppWatchMode.SMART_FILTER,
-                ),
+            val newApp = WatchedAppEntity(
+                packageName = sourcePackage,
+                appName = sourceAppName,
+                mode = AppWatchMode.SMART_FILTER,
             )
+            dao.upsertWatchedApp(newApp)
+            cachedApps?.put(sourcePackage, newApp)
         }
 
         if (shouldTrack && firstReminderAt != null) {
-            ReminderScheduler.scheduleReminder(context, newId, firstReminderAt)
+            ReminderScheduler.scheduleReminder(
+                context = context,
+                alertId = newId,
+                triggerAtMillis = firstReminderAt,
+                useBatteryFriendlyWindow = settings.batterySaverEnabled && priority != AlertPriority.CRITICAL,
+            )
         }
         return newId
     }
@@ -123,7 +222,7 @@ class AlertRepository(
     ): Long {
         val now = System.currentTimeMillis()
         val settings = prefs.current()
-        val enabledRules = dao.getEnabledRules()
+        val enabledRules = getEnabledRulesCached()
         val parsed = SmartNotificationParser.parse(
             title = title,
             body = body,
@@ -131,7 +230,15 @@ class AlertRepository(
             referenceTimeMillis = now,
         )
         val interval = (repeatMinutes ?: settings.defaultRepeatMinutes).coerceIn(1, 180)
-        val nextAt = now + interval * 60_000L
+        val priority = explicitPriority ?: if (parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority
+        val nextAt = computeNextTriggerMillis(
+            nowMillis = now,
+            baseIntervalMinutes = interval,
+            remindCount = if (fireImmediately) 1 else 0,
+            priority = priority,
+            settings = settings,
+            respectQuietHours = false,
+        )
 
         val entity = CapturedAlertEntity(
             notificationKey = "manual:$now",
@@ -140,7 +247,7 @@ class AlertRepository(
             title = title.trim(),
             body = body.trim(),
             category = explicitCategory ?: parsed.category,
-            priority = explicitPriority ?: if (parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority,
+            priority = priority,
             extractedDateText = parsed.extractedDateText,
             extractedEventMillis = parsed.extractedEventMillis,
             matchedKeywords = parsed.matchedKeywords.joinToString(", "),
@@ -156,7 +263,12 @@ class AlertRepository(
         if (fireImmediately) {
             ReminderNotifier.postPersistentAlert(context, saved, settings, forceNotify = true)
         }
-        ReminderScheduler.scheduleReminder(context, id, nextAt)
+        ReminderScheduler.scheduleReminder(
+            context = context,
+            alertId = id,
+            triggerAtMillis = nextAt,
+            useBatteryFriendlyWindow = settings.batterySaverEnabled && priority != AlertPriority.CRITICAL,
+        )
         return id
     }
 
@@ -170,18 +282,75 @@ class AlertRepository(
 
         val now = System.currentTimeMillis()
         val settings = prefs.current()
-        val nextAt = now + alert.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val isCritical = alert.priority == AlertPriority.CRITICAL
+
+        // Sleep directly until quiet hours end instead of waking the CPU every few minutes all night
+        if (ReminderNotifier.isInQuietHours(settings, alert.priority)) {
+            val wakeAt = ReminderNotifier.nextQuietHoursEndMillis(settings, now)
+            dao.updateAlert(alert.copy(status = AlertStatus.PENDING, snoozedUntil = null, nextReminderAt = wakeAt))
+            ReminderScheduler.scheduleReminder(
+                context = context,
+                alertId = alertId,
+                triggerAtMillis = wakeAt,
+                useBatteryFriendlyWindow = settings.batterySaverEnabled && !isCritical,
+            )
+            return
+        }
+
+        val nextCount = alert.remindCount + 1
+        val nextAt = computeNextTriggerMillis(
+            nowMillis = now,
+            baseIntervalMinutes = alert.repeatIntervalMinutes,
+            remindCount = nextCount,
+            priority = alert.priority,
+            settings = settings,
+            respectQuietHours = true,
+        )
 
         val updated = alert.copy(
             status = AlertStatus.PENDING,
             snoozedUntil = null,
             nextReminderAt = nextAt,
-            remindCount = alert.remindCount + 1,
+            remindCount = nextCount,
         )
         dao.updateAlert(updated)
 
         ReminderNotifier.postPersistentAlert(context, updated, settings, forceNotify = false)
-        ReminderScheduler.scheduleReminder(context, alertId, nextAt)
+        ReminderScheduler.scheduleReminder(
+            context = context,
+            alertId = alertId,
+            triggerAtMillis = nextAt,
+            useBatteryFriendlyWindow = settings.batterySaverEnabled && !isCritical,
+        )
+    }
+
+    private fun computeNextTriggerMillis(
+        nowMillis: Long,
+        baseIntervalMinutes: Int,
+        remindCount: Int,
+        priority: AlertPriority,
+        settings: PingHoldSettings,
+        respectQuietHours: Boolean,
+    ): Long {
+        val isCritical = priority == AlertPriority.CRITICAL
+        val adaptedMinutes = ReminderScheduler.computeAdaptiveIntervalMinutes(
+            baseIntervalMinutes = baseIntervalMinutes,
+            remindCount = remindCount,
+            isCritical = isCritical,
+            adaptiveBackoffEnabled = settings.adaptiveBackoffEnabled,
+        )
+        val rawTrigger = nowMillis + adaptedMinutes * 60_000L
+        val coalesced = ReminderScheduler.alignTriggerMillis(
+            rawTriggerAtMillis = rawTrigger,
+            intervalMinutes = adaptedMinutes,
+            batterySaverEnabled = settings.batterySaverEnabled,
+            isCritical = isCritical,
+        )
+        return if (respectQuietHours && ReminderNotifier.isInQuietHours(settings, priority)) {
+            maxOf(coalesced, ReminderNotifier.nextQuietHoursEndMillis(settings, nowMillis))
+        } else {
+            coalesced
+        }
     }
 
     suspend fun acknowledgeAlert(alertId: Long) {
@@ -210,8 +379,16 @@ class AlertRepository(
 
     suspend fun restoreAndTrackAlert(alertId: Long) {
         val existing = dao.getAlertById(alertId) ?: return
+        val settings = prefs.current()
         val now = System.currentTimeMillis()
-        val nextAt = now + existing.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val nextAt = computeNextTriggerMillis(
+            nowMillis = now,
+            baseIntervalMinutes = existing.repeatIntervalMinutes,
+            remindCount = 0,
+            priority = existing.priority,
+            settings = settings,
+            respectQuietHours = false,
+        )
         dao.updateAlert(
             existing.copy(
                 isTracked = true,
@@ -221,11 +398,17 @@ class AlertRepository(
                 nextReminderAt = nextAt,
             ),
         )
-        ReminderScheduler.scheduleReminder(context, alertId, nextAt)
+        ReminderScheduler.scheduleReminder(
+            context = context,
+            alertId = alertId,
+            triggerAtMillis = nextAt,
+            useBatteryFriendlyWindow = settings.batterySaverEnabled && existing.priority != AlertPriority.CRITICAL,
+        )
     }
 
     suspend fun snoozeAlert(alertId: Long, minutes: Int) {
         val existing = dao.getAlertById(alertId) ?: return
+        val settings = prefs.current()
         ReminderNotifier.cancelAlertNotification(context, alertId)
         val triggerAt = System.currentTimeMillis() + minutes * 60_000L
         dao.updateAlert(
@@ -236,14 +419,26 @@ class AlertRepository(
                 nextReminderAt = triggerAt,
             ),
         )
-        ReminderScheduler.scheduleReminder(context, alertId, triggerAt)
+        ReminderScheduler.scheduleReminder(
+            context = context,
+            alertId = alertId,
+            triggerAtMillis = triggerAt,
+            useBatteryFriendlyWindow = settings.batterySaverEnabled && existing.priority != AlertPriority.CRITICAL,
+        )
     }
 
     suspend fun repingNow(alertId: Long) {
         val existing = dao.getAlertById(alertId) ?: return
         val settings = prefs.current()
         val now = System.currentTimeMillis()
-        val nextAt = now + existing.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val nextAt = computeNextTriggerMillis(
+            nowMillis = now,
+            baseIntervalMinutes = existing.repeatIntervalMinutes,
+            remindCount = 0,
+            priority = existing.priority,
+            settings = settings,
+            respectQuietHours = false,
+        )
         val updated = existing.copy(
             isTracked = true,
             status = AlertStatus.PENDING,
@@ -253,7 +448,12 @@ class AlertRepository(
         )
         dao.updateAlert(updated)
         ReminderNotifier.postPersistentAlert(context, updated, settings, forceNotify = true)
-        ReminderScheduler.scheduleReminder(context, alertId, nextAt)
+        ReminderScheduler.scheduleReminder(
+            context = context,
+            alertId = alertId,
+            triggerAtMillis = nextAt,
+            useBatteryFriendlyWindow = settings.batterySaverEnabled && existing.priority != AlertPriority.CRITICAL,
+        )
     }
 
     suspend fun togglePin(alert: CapturedAlertEntity) {
@@ -268,9 +468,17 @@ class AlertRepository(
         extractedDateText: String?,
         userNote: String?,
     ) {
+        val settings = prefs.current()
         val interval = repeatMinutes.coerceIn(1, 180)
         val nextAt = if (alert.isTracked && alert.status == AlertStatus.PENDING) {
-            System.currentTimeMillis() + interval * 60_000L
+            computeNextTriggerMillis(
+                nowMillis = System.currentTimeMillis(),
+                baseIntervalMinutes = interval,
+                remindCount = 0,
+                priority = priority,
+                settings = settings,
+                respectQuietHours = true,
+            )
         } else {
             alert.nextReminderAt
         }
@@ -285,7 +493,12 @@ class AlertRepository(
             ),
         )
         if (alert.isTracked && alert.status == AlertStatus.PENDING && nextAt != null) {
-            ReminderScheduler.scheduleReminder(context, alert.id, nextAt)
+            ReminderScheduler.scheduleReminder(
+                context = context,
+                alertId = alert.id,
+                triggerAtMillis = nextAt,
+                useBatteryFriendlyWindow = settings.batterySaverEnabled && priority != AlertPriority.CRITICAL,
+            )
         }
     }
 
@@ -301,11 +514,25 @@ class AlertRepository(
 
     suspend fun rescheduleAllPendingReminders() {
         val active = dao.getActiveTrackedAlerts()
+        val settings = prefs.current()
         val now = System.currentTimeMillis()
         for (alert in active) {
+            val isCritical = alert.priority == AlertPriority.CRITICAL
             val triggerAt = alert.nextReminderAt?.takeIf { it > now }
-                ?: (now + alert.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L)
-            ReminderScheduler.scheduleReminder(context, alert.id, triggerAt)
+                ?: computeNextTriggerMillis(
+                    nowMillis = now,
+                    baseIntervalMinutes = alert.repeatIntervalMinutes,
+                    remindCount = alert.remindCount,
+                    priority = alert.priority,
+                    settings = settings,
+                    respectQuietHours = true,
+                )
+            ReminderScheduler.scheduleReminder(
+                context = context,
+                alertId = alert.id,
+                triggerAtMillis = triggerAt,
+                useBatteryFriendlyWindow = settings.batterySaverEnabled && !isCritical,
+            )
         }
     }
 
@@ -326,21 +553,39 @@ class AlertRepository(
                 isDefault = false,
             ),
         )
+        if (id > 0L) invalidateRuleCache()
         return id > 0L
     }
 
     suspend fun toggleRule(rule: KeywordRuleEntity) {
         dao.updateRule(rule.copy(enabled = !rule.enabled))
+        invalidateRuleCache()
     }
 
     suspend fun deleteRule(rule: KeywordRuleEntity) {
         dao.deleteRule(rule)
+        invalidateRuleCache()
     }
 
     // Watched Apps
     suspend fun setAppMode(packageName: String, appName: String, mode: AppWatchMode) {
-        dao.upsertWatchedApp(WatchedAppEntity(packageName = packageName, appName = appName, mode = mode))
+        val entry = WatchedAppEntity(packageName = packageName, appName = appName, mode = mode)
+        dao.upsertWatchedApp(entry)
+        cacheMutex.withLock {
+            cachedApps?.put(packageName, entry)
+            ignoredPackages = if (mode == AppWatchMode.IGNORE) {
+                ignoredPackages + packageName
+            } else {
+                ignoredPackages - packageName
+            }
+        }
         if (mode == AppWatchMode.IGNORE) {
+            // Cancel alarms & tray notifications before removing rows so no ghost alarms wake the CPU
+            val ids = dao.getActiveAlertIdsFromPackage(packageName)
+            for (id in ids) {
+                ReminderScheduler.cancelReminder(context, id)
+                ReminderNotifier.cancelAlertNotification(context, id)
+            }
             dao.deleteActiveAlertsFromPackage(packageName)
         }
     }
@@ -361,19 +606,23 @@ class AlertRepository(
                 hitCount = 0,
             ),
         )
+        if (id > 0L) invalidateMuteCache()
         return id > 0L
     }
 
     suspend fun toggleMutedPattern(entity: MutedPatternEntity) {
         dao.updateMutedPattern(entity.copy(enabled = !entity.enabled))
+        invalidateMuteCache()
     }
 
     suspend fun deleteMutedPattern(entity: MutedPatternEntity) {
         dao.deleteMutedPattern(entity)
+        invalidateMuteCache()
     }
 
     suspend fun setMutedGroupEnabled(groupLabel: String, enabled: Boolean) {
         dao.setGroupMutedEnabled(groupLabel, enabled)
+        invalidateMuteCache()
     }
 
     suspend fun trainMarkJunk(
@@ -398,18 +647,32 @@ class AlertRepository(
         if (!phraseToKeep.isNullOrBlank()) {
             addKeywordRule(phraseToKeep, category, AlertPriority.HIGH)
         }
+        val settings = prefs.current()
         val now = System.currentTimeMillis()
-        val nextAt = now + alert.repeatIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val nextAt = computeNextTriggerMillis(
+            nowMillis = now,
+            baseIntervalMinutes = alert.repeatIntervalMinutes,
+            remindCount = 0,
+            priority = if (alert.priority == AlertPriority.LOW) AlertPriority.HIGH else alert.priority,
+            settings = settings,
+            respectQuietHours = false,
+        )
+        val priority = if (alert.priority == AlertPriority.LOW) AlertPriority.HIGH else alert.priority
         dao.updateAlert(
             alert.copy(
                 category = category,
-                priority = if (alert.priority == AlertPriority.LOW) AlertPriority.HIGH else alert.priority,
+                priority = priority,
                 isTracked = true,
                 status = AlertStatus.PENDING,
                 nextReminderAt = nextAt,
                 acknowledgedAt = null,
             ),
         )
-        ReminderScheduler.scheduleReminder(context, alert.id, nextAt)
+        ReminderScheduler.scheduleReminder(
+            context = context,
+            alertId = alert.id,
+            triggerAtMillis = nextAt,
+            useBatteryFriendlyWindow = settings.batterySaverEnabled && priority != AlertPriority.CRITICAL,
+        )
     }
 }
