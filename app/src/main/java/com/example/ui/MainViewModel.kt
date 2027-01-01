@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.PingHoldApplication
+import com.example.cloud.CloudSyncRepository
 import com.example.data.AlertRepository
 import com.example.data.db.CapturedAlertEntity
 import com.example.data.db.KeywordRuleEntity
@@ -21,11 +22,18 @@ import com.example.data.prefs.PingHoldSettings
 import com.example.data.prefs.UserPreferencesRepository
 import com.example.domain.ParsedAlertResult
 import com.example.domain.SmartNotificationParser
+import com.example.ai.GeminiClassifyResult
+import com.example.ai.GeminiNotificationClassifier
+import com.example.ai.GeminiRoutingPolicy
+import com.example.ai.GeminiVerdict
 import com.example.notifications.PermissionUtils
 import com.example.updater.AppUpdater
 import com.example.updater.UpdateCheckResult
 import com.example.updater.UpdateReleaseInfo
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +42,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -71,6 +80,20 @@ data class UpdateUiState(
     val isUpToDate: Boolean = false,
 )
 
+data class CloudSyncUiState(
+    val syncedAlertsCount: Int = 0,
+    val isSyncing: Boolean = false,
+    val statusMessage: String? = null,
+    val isError: Boolean = false,
+)
+
+sealed interface GeminiTestUiState {
+    data object Idle : GeminiTestUiState
+    data object Loading : GeminiTestUiState
+    data class Success(val verdict: GeminiVerdict, val fromCache: Boolean) : GeminiTestUiState
+    data class Error(val message: String) : GeminiTestUiState
+}
+
 data class MainUiState(
     val alerts: List<CapturedAlertEntity> = emptyList(),
     val rules: List<KeywordRuleEntity> = emptyList(),
@@ -80,6 +103,8 @@ data class MainUiState(
     val settings: PingHoldSettings = PingHoldSettings(),
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val updateState: UpdateUiState = UpdateUiState(),
+    val cloudState: CloudSyncUiState = CloudSyncUiState(),
+    val geminiTestState: GeminiTestUiState = GeminiTestUiState.Idle,
     val selectedCategoryFilter: AlertCategory? = null,
     val searchQuery: String = "",
     val agendaGrouping: AgendaGrouping = AgendaGrouping.TIMELINE,
@@ -145,6 +170,8 @@ private data class LocalUiFilterState(
     val permissions: PermissionSnapshot = PermissionSnapshot(),
     val installedApps: List<WatchedAppEntity> = emptyList(),
     val updateState: UpdateUiState = UpdateUiState(),
+    val cloudState: CloudSyncUiState = CloudSyncUiState(),
+    val geminiTestState: GeminiTestUiState = GeminiTestUiState.Idle,
 )
 
 private data class DataSnapshot(
@@ -158,6 +185,7 @@ class MainViewModel(
     application: Application,
     private val repository: AlertRepository,
     private val preferences: UserPreferencesRepository,
+    private val cloudSyncRepository: CloudSyncRepository,
 ) : AndroidViewModel(application) {
 
     private val _filters = MutableStateFlow(LocalUiFilterState())
@@ -190,6 +218,8 @@ class MainViewModel(
             settings = settings,
             permissions = filter.permissions,
             updateState = filter.updateState,
+            cloudState = filter.cloudState,
+            geminiTestState = filter.geminiTestState,
             selectedCategoryFilter = filter.selectedCategory,
             searchQuery = filter.searchQuery,
             agendaGrouping = filter.agendaGrouping,
@@ -209,6 +239,119 @@ class MainViewModel(
     init {
         refreshPermissions()
         maybeAutoCheckUpdates()
+        observeCloudAlertsCount()
+    }
+
+    private fun observeCloudAlertsCount() {
+        val uid = Firebase.auth.currentUser?.uid ?: return
+        viewModelScope.launch {
+            cloudSyncRepository.observeSyncedAlerts(uid)
+                .catch { err ->
+                    if (err is CancellationException) throw err
+                    _filters.value = _filters.value.copy(
+                        cloudState = _filters.value.cloudState.copy(
+                            statusMessage = err.message ?: "Unable to connect to cloud backup.",
+                            isError = true,
+                        ),
+                    )
+                }
+                .collect { synced ->
+                    _filters.value = _filters.value.copy(
+                        cloudState = _filters.value.cloudState.copy(
+                            syncedAlertsCount = synced.size,
+                        ),
+                    )
+                }
+        }
+    }
+
+    fun syncNowToCloud() {
+        if (_filters.value.cloudState.isSyncing) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _filters.value = _filters.value.copy(
+                cloudState = _filters.value.cloudState.copy(
+                    isSyncing = true,
+                    statusMessage = "Backing up to cloud...",
+                    isError = false,
+                ),
+            )
+            val snap = uiState.value
+            val result = cloudSyncRepository.syncAllFromLocal(
+                alerts = snap.alerts,
+                rules = snap.rules,
+                mutedPatterns = snap.mutedPatterns,
+                settings = snap.settings,
+            )
+            result.fold(
+                onSuccess = { summary ->
+                    val msg = "Backed up ${summary.alertsSynced} alert(s), ${summary.rulesSynced} rule(s) & ${summary.mutesSynced} mute(s)."
+                    _filters.value = _filters.value.copy(
+                        cloudState = _filters.value.cloudState.copy(
+                            isSyncing = false,
+                            statusMessage = msg,
+                            isError = false,
+                        ),
+                    )
+                    _snackbarEvents.tryEmit(msg)
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Backup failed. Check your connection and try again."
+                    _filters.value = _filters.value.copy(
+                        cloudState = _filters.value.cloudState.copy(
+                            isSyncing = false,
+                            statusMessage = msg,
+                            isError = true,
+                        ),
+                    )
+                    _snackbarEvents.tryEmit(msg)
+                },
+            )
+        }
+    }
+
+    fun restoreFromCloud() {
+        if (_filters.value.cloudState.isSyncing) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _filters.value = _filters.value.copy(
+                cloudState = _filters.value.cloudState.copy(
+                    isSyncing = true,
+                    statusMessage = "Restoring from cloud...",
+                    isError = false,
+                ),
+            )
+            val result = cloudSyncRepository.pullRestoreSnapshot()
+            result.fold(
+                onSuccess = { snapshot ->
+                    val addedAlerts = repository.restoreFromCloudSnapshot(
+                        alerts = snapshot.alerts,
+                        rules = snapshot.rules,
+                        mutedPatterns = snapshot.mutedPatterns,
+                        settings = snapshot.settings,
+                    )
+                    val msg = "Restored $addedAlerts new alert(s), ${snapshot.rules.size} rule(s) & ${snapshot.mutedPatterns.size} mute(s)."
+                    _filters.value = _filters.value.copy(
+                        cloudState = _filters.value.cloudState.copy(
+                            isSyncing = false,
+                            syncedAlertsCount = snapshot.alerts.size,
+                            statusMessage = msg,
+                            isError = false,
+                        ),
+                    )
+                    _snackbarEvents.tryEmit(msg)
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Restore failed. Check your connection and try again."
+                    _filters.value = _filters.value.copy(
+                        cloudState = _filters.value.cloudState.copy(
+                            isSyncing = false,
+                            statusMessage = msg,
+                            isError = true,
+                        ),
+                    )
+                    _snackbarEvents.tryEmit(msg)
+                },
+            )
+        }
     }
 
     fun selectTab(tab: AppDestination) {
@@ -564,6 +707,49 @@ class MainViewModel(
         viewModelScope.launch { preferences.setAdaptiveBackoffEnabled(enabled) }
     }
 
+    // Hybrid Gemini classifier controls
+    fun setGeminiEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setGeminiEnabled(enabled) }
+    }
+
+    fun setGeminiSkipSensitive(enabled: Boolean) {
+        viewModelScope.launch { preferences.setGeminiSkipSensitive(enabled) }
+    }
+
+    fun testGeminiClassifier(sampleText: String) {
+        val text = sampleText.trim()
+        if (text.isEmpty()) return
+        viewModelScope.launch {
+            _filters.value = _filters.value.copy(geminiTestState = GeminiTestUiState.Loading)
+            when (val result = GeminiNotificationClassifier.classify(
+                sourceAppName = "CatchUp Tester",
+                title = "Sample Notification",
+                body = text,
+                useCache = false,
+            )) {
+                is GeminiClassifyResult.Success -> {
+                    val v = result.verdict
+                    preferences.recordGeminiCall(
+                        dayKey = GeminiRoutingPolicy.todayKey(),
+                        status = "Test OK (${v.modelUsed}): ${if (v.keep) "KEEP ${v.category.shortLabel}" else "IGNORE"}",
+                    )
+                    _filters.value = _filters.value.copy(
+                        geminiTestState = GeminiTestUiState.Success(v, result.fromCache),
+                    )
+                }
+                is GeminiClassifyResult.Error -> {
+                    preferences.recordGeminiCall(
+                        dayKey = GeminiRoutingPolicy.todayKey(),
+                        status = "Error: ${result.message}",
+                    )
+                    _filters.value = _filters.value.copy(
+                        geminiTestState = GeminiTestUiState.Error(result.message),
+                    )
+                }
+            }
+        }
+    }
+
     // In-app updater
     fun saveUpdateRepo(rawInput: String) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -732,6 +918,7 @@ class MainViewModel(
                     application = app,
                     repository = app.container.alertRepository,
                     preferences = app.container.preferences,
+                    cloudSyncRepository = app.container.cloudSyncRepository,
                 )
             }
         }

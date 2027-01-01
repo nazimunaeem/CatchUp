@@ -1,0 +1,108 @@
+{
+  "entities": {
+    "SyncedAlert": {
+      "title": "SyncedAlert",
+      "description": "User-owned CatchUp alert backed up to Firestore for cross-device sync.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owning user." },
+        "sourceAppName": { "type": "string", "description": "Display name of the source app (1-120 chars)." },
+        "title": { "type": "string", "description": "Alert headline (1-200 chars)." },
+        "body": { "type": "string", "description": "Alert body text (0-2000 chars)." },
+        "category": {
+          "type": "string",
+          "enum": ["EXAM", "CLASS_UPDATE", "MEETING", "DEADLINE", "URGENT", "OFFER", "GENERAL"],
+          "description": "Alert category enum name."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["CRITICAL", "HIGH", "NORMAL", "LOW"],
+          "description": "Alert priority enum name."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "SNOOZED", "ACKNOWLEDGED", "IGNORED"],
+          "description": "Alert status enum name."
+        },
+        "pinned": { "type": "boolean", "description": "Whether the alert is pinned to the top." },
+        "repeatIntervalMinutes": { "type": "integer", "description": "Repeat interval in minutes (1-180)." },
+        "extractedDateText": { "type": "string", "description": "Optional extracted human date/time label." },
+        "matchedKeywords": { "type": "string", "description": "Optional comma-separated highlighted keywords." },
+        "userNote": { "type": "string", "description": "Optional user or Gemini explanation note." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "sourceAppName", "title", "body", "category", "priority", "status", "pinned", "repeatIntervalMinutes", "createdAt", "updatedAt"]
+    },
+    "SyncedRule": {
+      "title": "SyncedRule",
+      "description": "Custom keyword keep-rule owned by a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owning user." },
+        "keyword": { "type": "string", "description": "Keyword or phrase to keep (1-100 chars)." },
+        "targetCategory": {
+          "type": "string",
+          "enum": ["EXAM", "CLASS_UPDATE", "MEETING", "DEADLINE", "URGENT", "OFFER", "GENERAL"]
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["CRITICAL", "HIGH", "NORMAL", "LOW"]
+        },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "keyword", "targetCategory", "priority", "enabled", "createdAt", "updatedAt"]
+    },
+    "SyncedMutedPattern": {
+      "title": "SyncedMutedPattern",
+      "description": "Custom noise phrase mute pattern owned by a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owning user." },
+        "pattern": { "type": "string", "description": "Muted phrase (1-120 chars)." },
+        "groupLabel": { "type": "string", "description": "Filter group label (1-40 chars)." },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "pattern", "groupLabel", "enabled", "createdAt", "updatedAt"]
+    },
+    "SyncedSettings": {
+      "title": "SyncedSettings",
+      "description": "Cloud-synced CatchUp preferences for a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owning user." },
+        "defaultRepeatMinutes": { "type": "integer", "description": "1-180 minutes." },
+        "quietHoursEnabled": { "type": "boolean" },
+        "batterySaverEnabled": { "type": "boolean" },
+        "adaptiveBackoffEnabled": { "type": "boolean" },
+        "geminiEnabled": { "type": "boolean" },
+        "geminiSkipSensitive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "defaultRepeatMinutes", "quietHoursEnabled", "batterySaverEnabled", "adaptiveBackoffEnabled", "geminiEnabled", "geminiSkipSensitive", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/SyncedAlert" },
+      "description": "Per-user backed up CatchUp alerts."
+    },
+    "/users/{userId}/rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/SyncedRule" },
+      "description": "Per-user custom keep-keyword rules."
+    },
+    "/users/{userId}/muted_patterns/{patternId}": {
+      "schema": { "$ref": "#/entities/SyncedMutedPattern" },
+      "description": "Per-user custom muted noise patterns."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SyncedSettings" },
+      "description": "Per-user preference document (id: preferences)."
+    }
+  }
+}

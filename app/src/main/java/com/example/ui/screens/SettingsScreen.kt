@@ -58,6 +58,10 @@ import com.example.ui.components.visual
 @Composable
 fun SettingsScreen(
     uiState: MainUiState,
+    userEmail: String?,
+    onSyncNow: () -> Unit,
+    onRestoreFromCloud: () -> Unit,
+    onSignOut: () -> Unit,
     onEnableListener: () -> Unit,
     onRequestPostPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
@@ -72,6 +76,9 @@ fun SettingsScreen(
     onSetBatterySaver: (Boolean) -> Unit,
     onSetAdaptiveBackoff: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onSetGeminiEnabled: (Boolean) -> Unit,
+    onSetGeminiSkipSensitive: (Boolean) -> Unit,
+    onTestGemini: (String) -> Unit,
     onSaveUpdateRepo: (String) -> Unit,
     onCheckForUpdates: () -> Unit,
     onDownloadUpdate: () -> Unit,
@@ -106,6 +113,17 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        }
+
+        // Cloud Account & Backup
+        item {
+            CloudAccountCard(
+                cloudState = uiState.cloudState,
+                userEmail = userEmail,
+                onSyncNow = onSyncNow,
+                onRestoreFromCloud = onRestoreFromCloud,
+                onSignOut = onSignOut,
+            )
         }
 
         // Permissions Health
@@ -321,6 +339,17 @@ fun SettingsScreen(
                 onSetBatterySaver = onSetBatterySaver,
                 onSetAdaptiveBackoff = onSetAdaptiveBackoff,
                 onOpenBatterySettings = onOpenBatterySettings,
+            )
+        }
+
+        // Hybrid Gemini AI Filter
+        item {
+            GeminiMiddleCard(
+                settings = settings,
+                testState = uiState.geminiTestState,
+                onSetGeminiEnabled = onSetGeminiEnabled,
+                onSetSkipSensitive = onSetGeminiSkipSensitive,
+                onTestGemini = onTestGemini,
             )
         }
 

@@ -1,0 +1,174 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidCategory(cat) {
+      return cat in ['EXAM', 'CLASS_UPDATE', 'MEETING', 'DEADLINE', 'URGENT', 'OFFER', 'GENERAL'];
+    }
+
+    function isValidPriority(prio) {
+      return prio in ['CRITICAL', 'HIGH', 'NORMAL', 'LOW'];
+    }
+
+    function isValidStatus(status) {
+      return status in ['PENDING', 'SNOOZED', 'ACKNOWLEDGED', 'IGNORED'];
+    }
+
+    function isValidAlert(data, userId) {
+      return data.userId == userId &&
+        data.sourceAppName is string && data.sourceAppName.size() >= 1 && data.sourceAppName.size() <= 120 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.body is string && data.body.size() <= 2000 &&
+        data.category is string && isValidCategory(data.category) &&
+        data.priority is string && isValidPriority(data.priority) &&
+        data.status is string && isValidStatus(data.status) &&
+        data.pinned is bool &&
+        data.repeatIntervalMinutes is int && data.repeatIntervalMinutes >= 1 && data.repeatIntervalMinutes <= 180 &&
+        (!('extractedDateText' in data) || data.extractedDateText == null || (data.extractedDateText is string && data.extractedDateText.size() <= 120)) &&
+        (!('matchedKeywords' in data) || data.matchedKeywords == null || (data.matchedKeywords is string && data.matchedKeywords.size() <= 400)) &&
+        (!('userNote' in data) || data.userNote == null || (data.userNote is string && data.userNote.size() <= 500)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidRule(data, userId) {
+      return data.userId == userId &&
+        data.keyword is string && data.keyword.size() >= 1 && data.keyword.size() <= 100 &&
+        data.targetCategory is string && isValidCategory(data.targetCategory) &&
+        data.priority is string && isValidPriority(data.priority) &&
+        data.enabled is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMutedPattern(data, userId) {
+      return data.userId == userId &&
+        data.pattern is string && data.pattern.size() >= 1 && data.pattern.size() <= 120 &&
+        data.groupLabel is string && data.groupLabel.size() >= 1 && data.groupLabel.size() <= 40 &&
+        data.enabled is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSettings(data, userId) {
+      return data.userId == userId &&
+        data.defaultRepeatMinutes is int && data.defaultRepeatMinutes >= 1 && data.defaultRepeatMinutes <= 180 &&
+        data.quietHoursEnabled is bool &&
+        data.batterySaverEnabled is bool &&
+        data.adaptiveBackoffEnabled is bool &&
+        data.geminiEnabled is bool &&
+        data.geminiSkipSensitive is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // Per-user backed up CatchUp alerts
+    match /users/{userId}/alerts/{alertId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(alertId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(alertId) &&
+        incoming().keys().hasAll(['userId', 'sourceAppName', 'title', 'body', 'category', 'priority', 'status', 'pinned', 'repeatIntervalMinutes', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'sourceAppName', 'title', 'body', 'category', 'priority', 'status', 'pinned', 'repeatIntervalMinutes', 'extractedDateText', 'matchedKeywords', 'userNote', 'createdAt', 'updatedAt']) &&
+        isValidAlert(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(alertId) &&
+        isValidAlert(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['sourceAppName', 'title', 'body', 'category', 'priority', 'status', 'pinned', 'repeatIntervalMinutes', 'extractedDateText', 'matchedKeywords', 'userNote', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(alertId);
+    }
+
+    // Per-user custom keyword rules
+    match /users/{userId}/rules/{ruleId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(ruleId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(ruleId) &&
+        incoming().keys().hasAll(['userId', 'keyword', 'targetCategory', 'priority', 'enabled', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'keyword', 'targetCategory', 'priority', 'enabled', 'createdAt', 'updatedAt']) &&
+        isValidRule(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(ruleId) &&
+        isValidRule(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['keyword', 'targetCategory', 'priority', 'enabled', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(ruleId);
+    }
+
+    // Per-user muted noise patterns
+    match /users/{userId}/muted_patterns/{patternId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(patternId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(patternId) &&
+        incoming().keys().hasAll(['userId', 'pattern', 'groupLabel', 'enabled', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'pattern', 'groupLabel', 'enabled', 'createdAt', 'updatedAt']) &&
+        isValidMutedPattern(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(patternId) &&
+        isValidMutedPattern(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['pattern', 'groupLabel', 'enabled', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(patternId);
+    }
+
+    // Per-user synced settings
+    match /users/{userId}/settings/{settingId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(settingId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(settingId) &&
+        incoming().keys().hasAll(['userId', 'defaultRepeatMinutes', 'quietHoursEnabled', 'batterySaverEnabled', 'adaptiveBackoffEnabled', 'geminiEnabled', 'geminiSkipSensitive', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'defaultRepeatMinutes', 'quietHoursEnabled', 'batterySaverEnabled', 'adaptiveBackoffEnabled', 'geminiEnabled', 'geminiSkipSensitive', 'createdAt', 'updatedAt']) &&
+        isValidSettings(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(settingId) &&
+        isValidSettings(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['defaultRepeatMinutes', 'quietHoursEnabled', 'batterySaverEnabled', 'adaptiveBackoffEnabled', 'geminiEnabled', 'geminiSkipSensitive', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(settingId);
+    }
+  }
+}

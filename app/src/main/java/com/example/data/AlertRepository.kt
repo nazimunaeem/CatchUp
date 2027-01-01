@@ -11,6 +11,9 @@ import com.example.data.model.AlertPriority
 import com.example.data.model.AlertStatus
 import com.example.data.model.AppWatchMode
 import com.example.data.model.DefaultMutedSeeds
+import com.example.ai.GeminiClassifyResult
+import com.example.ai.GeminiNotificationClassifier
+import com.example.ai.GeminiRoutingPolicy
 import com.example.data.prefs.PingHoldSettings
 import com.example.data.prefs.UserPreferencesRepository
 import com.example.domain.SmartNotificationParser
@@ -148,20 +151,72 @@ class AlertRepository(
             return null
         }
 
-        val shouldTrack = forceTrack || (parsed.isImportant && settings.shouldAutoTrack(parsed.category))
+        // Hybrid "Gemini in the middle": only borderline non-muted alerts are sent to Gemini
+        var resolvedCategory = parsed.category
+        var resolvedPriority = if (forceTrack && parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority
+        var resolvedDateText = parsed.extractedDateText
+        var resolvedKeywords = parsed.matchedKeywords
+        var resolvedImportant = parsed.isImportant
+        var geminiNote: String? = null
+
+        val todayKey = GeminiRoutingPolicy.todayKey()
+        val usedToday = if (settings.geminiCountDayKey == todayKey) settings.geminiCallsToday else 0
+        val hasQuota = usedToday < settings.geminiDailyLimit
+
+        if (settings.geminiEnabled && !forceTrack && GeminiRoutingPolicy.shouldEscalateToGemini(
+                localResult = parsed,
+                title = title,
+                body = body,
+                skipSensitive = settings.geminiSkipSensitive,
+                hasRemainingQuota = hasQuota,
+            )
+        ) {
+            when (val aiResult = GeminiNotificationClassifier.classify(sourceAppName, title, body)) {
+                is GeminiClassifyResult.Success -> {
+                    val v = aiResult.verdict
+                    if (!aiResult.fromCache) {
+                        prefs.recordGeminiCall(
+                            dayKey = todayKey,
+                            status = "OK (${v.modelUsed}): ${if (v.keep) "KEEP ${v.category.shortLabel}" else "IGNORE"}",
+                        )
+                    }
+                    if (!v.keep) {
+                        if (!settings.captureUnmatchedMessages) {
+                            return null
+                        }
+                        resolvedImportant = false
+                        resolvedCategory = v.category
+                        resolvedPriority = AlertPriority.LOW
+                        geminiNote = if (v.reason.isNotBlank()) "Gemini: ${v.reason}" else "Gemini: Filtered as low-priority"
+                    } else {
+                        resolvedImportant = true
+                        resolvedCategory = v.category
+                        resolvedPriority = v.priority
+                        resolvedDateText = v.extractedDateText ?: resolvedDateText
+                        resolvedKeywords = (v.keywords + resolvedKeywords).distinctBy { it.lowercase() }.take(6)
+                        geminiNote = if (v.reason.isNotBlank()) "Gemini: ${v.reason}" else "Classified by Gemini"
+                    }
+                }
+                is GeminiClassifyResult.Error -> {
+                    // Surface real error in Settings and fall back to local parser so important alerts aren't lost
+                    prefs.recordGeminiCall(dayKey = todayKey, status = "Error: ${aiResult.message}")
+                }
+            }
+        }
+
+        val shouldTrack = forceTrack || (resolvedImportant && settings.shouldAutoTrack(resolvedCategory))
 
         if (!shouldTrack && !settings.captureUnmatchedMessages) {
             return null
         }
 
         val intervalMins = settings.defaultRepeatMinutes.coerceAtLeast(1)
-        val priority = if (forceTrack && parsed.priority == AlertPriority.LOW) AlertPriority.HIGH else parsed.priority
         val firstReminderAt = if (shouldTrack) {
             computeNextTriggerMillis(
                 nowMillis = postedAt,
                 baseIntervalMinutes = intervalMins,
                 remindCount = 0,
-                priority = priority,
+                priority = resolvedPriority,
                 settings = settings,
                 respectQuietHours = true,
             )
@@ -175,17 +230,18 @@ class AlertRepository(
             sourceAppName = sourceAppName,
             title = title,
             body = body,
-            category = parsed.category,
-            priority = priority,
-            extractedDateText = parsed.extractedDateText,
+            category = resolvedCategory,
+            priority = resolvedPriority,
+            extractedDateText = resolvedDateText,
             extractedEventMillis = parsed.extractedEventMillis,
-            matchedKeywords = parsed.matchedKeywords.joinToString(", "),
+            matchedKeywords = resolvedKeywords.joinToString(", "),
             receivedAt = postedAt,
             status = if (shouldTrack) AlertStatus.PENDING else AlertStatus.IGNORED,
             isTracked = shouldTrack,
             repeatIntervalMinutes = intervalMins,
             nextReminderAt = firstReminderAt,
             remindCount = 0,
+            userNote = geminiNote,
         )
 
         val newId = dao.insertAlert(entity)
@@ -205,7 +261,7 @@ class AlertRepository(
                 context = context,
                 alertId = newId,
                 triggerAtMillis = firstReminderAt,
-                useBatteryFriendlyWindow = settings.batterySaverEnabled && priority != AlertPriority.CRITICAL,
+                useBatteryFriendlyWindow = settings.batterySaverEnabled && resolvedPriority != AlertPriority.CRITICAL,
             )
         }
         return newId
@@ -674,5 +730,72 @@ class AlertRepository(
             triggerAtMillis = nextAt,
             useBatteryFriendlyWindow = settings.batterySaverEnabled && priority != AlertPriority.CRITICAL,
         )
+    }
+
+    suspend fun restoreFromCloudSnapshot(
+        alerts: List<com.example.cloud.SyncedAlert>,
+        rules: List<com.example.cloud.SyncedRule>,
+        mutedPatterns: List<com.example.cloud.SyncedMutedPattern>,
+        settings: com.example.cloud.SyncedSettings?,
+    ): Int {
+        var restoredAlerts = 0
+        for (item in alerts) {
+            val entity = item.toLocalEntity()
+            val dup = dao.findRecentDuplicate(
+                sourcePackage = entity.sourcePackage,
+                title = entity.title,
+                body = entity.body,
+                sinceMillis = entity.receivedAt - 60_000L,
+            )
+            if (dup == null) {
+                dao.insertAlert(entity)
+                restoredAlerts++
+            }
+        }
+        var rulesChanged = false
+        for (rule in rules) {
+            val clean = rule.keyword.trim().lowercase()
+            if (clean.isEmpty()) continue
+            val cat = runCatching { AlertCategory.valueOf(rule.targetCategory) }.getOrDefault(AlertCategory.GENERAL)
+            val prio = runCatching { AlertPriority.valueOf(rule.priority) }.getOrDefault(AlertPriority.NORMAL)
+            val inserted = dao.insertRule(
+                KeywordRuleEntity(
+                    keyword = clean,
+                    targetCategory = cat,
+                    priority = prio,
+                    enabled = rule.enabled,
+                    isDefault = false,
+                ),
+            )
+            if (inserted > 0L) rulesChanged = true
+        }
+        if (rulesChanged) invalidateRuleCache()
+
+        var mutesChanged = false
+        for (mute in mutedPatterns) {
+            val clean = mute.pattern.trim().lowercase()
+            if (clean.isEmpty()) continue
+            val inserted = dao.insertMutedPattern(
+                MutedPatternEntity(
+                    pattern = clean,
+                    groupLabel = mute.groupLabel.ifBlank { DefaultMutedSeeds.GROUP_CUSTOM },
+                    enabled = mute.enabled,
+                    isDefault = false,
+                    hitCount = 0,
+                ),
+            )
+            if (inserted > 0L) mutesChanged = true
+        }
+        if (mutesChanged) invalidateMuteCache()
+
+        if (settings != null) {
+            prefs.setDefaultRepeatMinutes(settings.defaultRepeatMinutes)
+            prefs.setQuietHoursEnabled(settings.quietHoursEnabled)
+            prefs.setBatterySaverEnabled(settings.batterySaverEnabled)
+            prefs.setAdaptiveBackoffEnabled(settings.adaptiveBackoffEnabled)
+            prefs.setGeminiEnabled(settings.geminiEnabled)
+            prefs.setGeminiSkipSensitive(settings.geminiSkipSensitive)
+        }
+        return restoredAlerts
     }
 }

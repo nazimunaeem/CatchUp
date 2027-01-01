@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-catchup-413e3154-dbe3-42f4-8572-ab5e5faca890</string>
+    <string name="recaptcha_site_key" translatable="false">6Les8lUuAAAAAKU-Yl128IWSFFM9dwPESR7ogHeb</string>
+</resources>

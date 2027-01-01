@@ -39,6 +39,13 @@ data class PingHoldSettings(
     val autoCheckUpdates: Boolean = false,
     val includePrereleaseUpdates: Boolean = false,
     val lastUpdateCheckMillis: Long = 0L,
+    // Hybrid Gemini classifier settings
+    val geminiEnabled: Boolean = true,
+    val geminiSkipSensitive: Boolean = true,
+    val geminiDailyLimit: Int = 30,
+    val geminiCallsToday: Int = 0,
+    val geminiCountDayKey: String = "",
+    val geminiLastStatus: String = "",
 ) {
     fun shouldAutoTrack(category: AlertCategory): Boolean =
         autoTrackCategories.contains(category.name)
@@ -62,6 +69,12 @@ class UserPreferencesRepository(private val context: Context) {
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val INCLUDE_PRERELEASE_UPDATES = booleanPreferencesKey("include_prerelease_updates")
         val LAST_UPDATE_CHECK_MILLIS = longPreferencesKey("last_update_check_millis")
+        val GEMINI_ENABLED = booleanPreferencesKey("gemini_enabled")
+        val GEMINI_SKIP_SENSITIVE = booleanPreferencesKey("gemini_skip_sensitive")
+        val GEMINI_DAILY_LIMIT = intPreferencesKey("gemini_daily_limit")
+        val GEMINI_CALLS_TODAY = intPreferencesKey("gemini_calls_today")
+        val GEMINI_COUNT_DAY_KEY = stringPreferencesKey("gemini_count_day_key")
+        val GEMINI_LAST_STATUS = stringPreferencesKey("gemini_last_status")
     }
 
     val settings: Flow<PingHoldSettings> = context.pingHoldDataStore.data.map { prefs ->
@@ -83,6 +96,12 @@ class UserPreferencesRepository(private val context: Context) {
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: false,
             includePrereleaseUpdates = prefs[Keys.INCLUDE_PRERELEASE_UPDATES] ?: false,
             lastUpdateCheckMillis = prefs[Keys.LAST_UPDATE_CHECK_MILLIS] ?: 0L,
+            geminiEnabled = prefs[Keys.GEMINI_ENABLED] ?: true,
+            geminiSkipSensitive = prefs[Keys.GEMINI_SKIP_SENSITIVE] ?: true,
+            geminiDailyLimit = prefs[Keys.GEMINI_DAILY_LIMIT] ?: 30,
+            geminiCallsToday = prefs[Keys.GEMINI_CALLS_TODAY] ?: 0,
+            geminiCountDayKey = prefs[Keys.GEMINI_COUNT_DAY_KEY].orEmpty(),
+            geminiLastStatus = prefs[Keys.GEMINI_LAST_STATUS].orEmpty(),
         )
     }
 
@@ -154,5 +173,31 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setLastUpdateCheckMillis(timestamp: Long) {
         context.pingHoldDataStore.edit { it[Keys.LAST_UPDATE_CHECK_MILLIS] = timestamp }
+    }
+
+    suspend fun setGeminiEnabled(enabled: Boolean) {
+        context.pingHoldDataStore.edit { it[Keys.GEMINI_ENABLED] = enabled }
+    }
+
+    suspend fun setGeminiSkipSensitive(enabled: Boolean) {
+        context.pingHoldDataStore.edit { it[Keys.GEMINI_SKIP_SENSITIVE] = enabled }
+    }
+
+    suspend fun setGeminiDailyLimit(limit: Int) {
+        context.pingHoldDataStore.edit { it[Keys.GEMINI_DAILY_LIMIT] = limit.coerceIn(5, 200) }
+    }
+
+    suspend fun recordGeminiCall(dayKey: String, status: String) {
+        context.pingHoldDataStore.edit { prefs ->
+            val currentDay = prefs[Keys.GEMINI_COUNT_DAY_KEY].orEmpty()
+            val nextCount = if (currentDay == dayKey) (prefs[Keys.GEMINI_CALLS_TODAY] ?: 0) + 1 else 1
+            prefs[Keys.GEMINI_COUNT_DAY_KEY] = dayKey
+            prefs[Keys.GEMINI_CALLS_TODAY] = nextCount
+            prefs[Keys.GEMINI_LAST_STATUS] = status.take(180)
+        }
+    }
+
+    suspend fun setGeminiLastStatus(status: String) {
+        context.pingHoldDataStore.edit { it[Keys.GEMINI_LAST_STATUS] = status.take(180) }
     }
 }

@@ -10,7 +10,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -49,8 +48,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +63,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ai.configureAppCheck
 import com.example.notifications.PermissionUtils
 import com.example.notifications.ReminderNotifier
 import com.example.updater.AppUpdater
@@ -69,25 +72,75 @@ import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
 import com.example.ui.screens.AddAlertDialog
 import com.example.ui.screens.AlertDetailSheet
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.InboxScreen
 import com.example.ui.screens.OrganizedScreen
 import com.example.ui.screens.QuickTrainSheet
 import com.example.ui.screens.RulesScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.signOutGoogleAccount
 import com.example.ui.theme.PingHoldTheme
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MainViewModel by viewModels { MainViewModel.Factory }
+    private var pendingAlertIntentId = mutableStateOf<Long?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configure Firebase App Check with launch intent before any UI, ViewModel, or Firebase call.
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         handleIntentAlertId(intent)
 
         setContent {
             PingHoldTheme {
-                PingHoldApp(viewModel = viewModel)
+                val auth = remember { Firebase.auth }
+                var currentUser by remember { mutableStateOf(auth.currentUser) }
+                val scope = rememberCoroutineScope()
+                val context = LocalContext.current
+
+                DisposableEffect(auth) {
+                    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+                        currentUser = firebaseAuth.currentUser
+                    }
+                    auth.addAuthStateListener(listener)
+                    onDispose { auth.removeAuthStateListener(listener) }
+                }
+
+                val signedInUser = currentUser
+                if (signedInUser == null) {
+                    AuthScreen(
+                        onSignedIn = { currentUser = auth.currentUser },
+                    )
+                } else {
+                    val uid = signedInUser.uid
+                    key(uid) {
+                        val scopedViewModel: MainViewModel = viewModel(
+                            key = uid,
+                            factory = MainViewModel.Factory,
+                        )
+                        val incomingId = pendingAlertIntentId.value
+                        LaunchedEffect(incomingId) {
+                            if (incomingId != null && incomingId > 0L) {
+                                scopedViewModel.handleIncomingAlertIntent(incomingId)
+                                pendingAlertIntentId.value = null
+                            }
+                        }
+                        PingHoldApp(
+                            viewModel = scopedViewModel,
+                            userEmail = signedInUser.email,
+                            onSignOut = {
+                                scope.launch {
+                                    signOutGoogleAccount(context)
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -101,13 +154,17 @@ class MainActivity : ComponentActivity() {
     private fun handleIntentAlertId(intent: Intent?) {
         val alertId = intent?.getLongExtra(ReminderNotifier.EXTRA_ALERT_ID, -1L) ?: -1L
         if (alertId > 0L) {
-            viewModel.handleIncomingAlertIntent(alertId)
+            pendingAlertIntentId.value = alertId
         }
     }
 }
 
 @Composable
-private fun PingHoldApp(viewModel: MainViewModel) {
+private fun PingHoldApp(
+    viewModel: MainViewModel,
+    userEmail: String?,
+    onSignOut: () -> Unit,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -375,6 +432,10 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                         )
                         AppDestination.SETTINGS -> SettingsScreen(
                             uiState = uiState,
+                            userEmail = userEmail,
+                            onSyncNow = viewModel::syncNowToCloud,
+                            onRestoreFromCloud = viewModel::restoreFromCloud,
+                            onSignOut = onSignOut,
                             onEnableListener = openListenerSettings,
                             onRequestPostPermission = requestPostNotifications,
                             onOpenAppSettings = { PermissionUtils.openAppDetailsSettings(context) },
@@ -389,6 +450,9 @@ private fun PingHoldApp(viewModel: MainViewModel) {
                             onSetBatterySaver = viewModel::setBatterySaverEnabled,
                             onSetAdaptiveBackoff = viewModel::setAdaptiveBackoffEnabled,
                             onOpenBatterySettings = { PermissionUtils.openBatteryOptimizationSettings(context) },
+                            onSetGeminiEnabled = viewModel::setGeminiEnabled,
+                            onSetGeminiSkipSensitive = viewModel::setGeminiSkipSensitive,
+                            onTestGemini = viewModel::testGeminiClassifier,
                             onSaveUpdateRepo = viewModel::saveUpdateRepo,
                             onCheckForUpdates = viewModel::checkForUpdates,
                             onDownloadUpdate = viewModel::downloadAvailableUpdate,
